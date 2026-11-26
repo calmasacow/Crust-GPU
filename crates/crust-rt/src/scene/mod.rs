@@ -242,6 +242,10 @@ pub struct RayHit {
     pub prim_id: u32,
 }
 
+/// What [`Scene::visit_with_normals`] calls after each triangle: its
+/// per-vertex shading normals (`None` without), ray mask and `prim_id`.
+pub(crate) type NormalVisitor<'a> = dyn FnMut(Option<[Vec3A; 3]>, RayMask, u32) + 'a;
+
 /// A piece of attached geometry, as [`Scene::visit`] hands it out.
 #[derive(Clone, Copy, Debug)]
 pub enum Piece {
@@ -1228,16 +1232,51 @@ impl Scene {
         // order one tree gives.
         for part in crate::bvh::VisitPart::ALL {
             for tree in self.trees() {
-                tree.visit(ids.clone(), mask, None, &mut f, part);
+                tree.visit(ids.clone(), mask, None, &mut f, part, None);
+            }
+        }
+    }
+
+    /// [`Scene::visit`] for a backend that shades what it visits: each piece
+    /// is named by the `geom_id` a hit on it reports (inside an instance
+    /// that forwards inner ids, the inner part's, where `visit` names the
+    /// instance), and each [`Piece::Triangle`] is followed by a call to
+    /// `normal` with that triangle's per-vertex shading normals in the same
+    /// space (unnormalised), or `None` on a mesh that has none, its ray mask
+    /// and its `prim_id` (`u32::MAX` for a tessellated analytic shape): what
+    /// a backend shading smooth meshes outside this crate uploads.
+    pub fn visit_with_normals(
+        &self,
+        ids: std::ops::Range<u32>,
+        mask: RayMask,
+        mut f: impl FnMut(u32, Piece),
+        mut normal: impl FnMut(Option<[Vec3A; 3]>, RayMask, u32),
+    ) {
+        for part in crate::bvh::VisitPart::ALL {
+            for tree in self.trees() {
+                tree.visit(ids.clone(), mask, None, &mut f, part, Some(&mut normal));
             }
         }
     }
 
     /// Every piece of this scene, placed by `l2w`: an instance's contents.
-    pub(crate) fn visit_inner(&self, mask: RayMask, l2w: &Affine3A, f: &mut dyn FnMut(u32, Piece)) {
+    pub(crate) fn visit_inner(
+        &self,
+        mask: RayMask,
+        l2w: &Affine3A,
+        f: &mut dyn FnMut(u32, Piece),
+        mut normal: Option<&mut NormalVisitor<'_>>,
+    ) {
         for part in crate::bvh::VisitPart::ALL {
             for tree in self.trees() {
-                tree.visit(0..u32::MAX, mask, Some(l2w), f, part);
+                tree.visit(
+                    0..u32::MAX,
+                    mask,
+                    Some(l2w),
+                    f,
+                    part,
+                    normal.as_mut().map(|g| &mut **g as &mut NormalVisitor<'_>),
+                );
             }
         }
     }

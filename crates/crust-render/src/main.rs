@@ -329,6 +329,20 @@ struct RenderArgs {
     /// last rewrite. The final EXR and PNG are the same with or without it.
     #[arg(long, value_name = "SECONDS", allow_negative_numbers = true, value_parser = parse_checkpoint)]
     checkpoint: Option<Duration>,
+    /// Where the render runs. `optix` traces on an NVIDIA GPU (a build with
+    /// the `optix` feature): the OpenPBR base slab, emission, area, dome
+    /// and distant lights, beauty only. Features it cannot render are
+    /// named in a warning; AOV products, `--region`, volumes and
+    /// `--checkpoint` refuse to run on it.
+    #[arg(long, value_enum, default_value_t = Device::Cpu)]
+    device: Device,
+}
+
+/// `--device`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Device {
+    Cpu,
+    Optix,
 }
 
 /// A render's scene flags read as its own (`cli.strategy`), as they were
@@ -1296,6 +1310,14 @@ fn render_and_write(cli: &RenderArgs, run: &RenderRun) -> std::result::Result<Wr
 
     // Camera
     let (img_width, img_height) = settings.get_dimensions();
+    if cli.device == Device::Optix {
+        // The GPU takes every sample it is given: no adaptive stop, which the
+        // stamp and the stats then say.
+        settings = settings.with_adaptive_sampling(settings.samples_per_pixel(), 0.0);
+    }
+    let gpu_scene = (cli.device == Device::Optix)
+        .then(|| optix_scene(cli, &camera, &world, &lights, &volumes, &settings, &aovs))
+        .transpose()?;
     let renderer = Renderer::new(camera, world, lights, settings).with_volumes(volumes);
     // Before the banner, so a Ctrl-C after it always finds the render to stop.
     (run.rendering)();
@@ -1311,7 +1333,11 @@ fn render_and_write(cli: &RenderArgs, run: &RenderRun) -> std::result::Result<Wr
         },
         settings.samples_per_pixel(),
         settings.max_depth(),
-        if cli.scanline { "scanline" } else { "bucket" },
+        match (cli.device, cli.scanline) {
+            (Device::Optix, _) => "OptiX",
+            (Device::Cpu, true) => "scanline",
+            (Device::Cpu, false) => "bucket",
+        },
         match cli.frame {
             Some(frame) => format!(", frame {frame}"),
             None => String::new(),
@@ -1367,7 +1393,10 @@ fn render_and_write(cli: &RenderArgs, run: &RenderRun) -> std::result::Result<Wr
     let control = run.control;
     let request = (!aovs.products.is_empty()).then_some(&aovs);
     let finished = AtomicBool::new(false);
-    let rendered = std::thread::scope(|s| {
+    let rendered = std::thread::scope(|s| -> std::result::Result<_, ExitCode> {
+        if let Some(flat) = &gpu_scene {
+            return optix_render(flat, &settings);
+        }
         if let Some((every, path)) = &checkpoint {
             let (color, finished) = (&output_color, &finished);
             s.spawn(move || checkpoints(control, *every, path, color, finished));
@@ -1375,8 +1404,8 @@ fn render_and_write(cli: &RenderArgs, run: &RenderRun) -> std::result::Result<Wr
         let rendered =
             renderer.render_with_control(!cli.scanline, Some(&progress), request, control);
         finished.store(true, Ordering::Release);
-        rendered
-    });
+        Ok(rendered)
+    })?;
     // From here on a Ctrl-C quits: the render has returned, and what is left
     // is writing it. A Ctrl-C accepted while rendering ends the run with
     // `INTERRUPTED` whether or not it cut the render short; the outputs say
@@ -1528,6 +1557,134 @@ fn render_and_write(cli: &RenderArgs, run: &RenderRun) -> std::result::Result<Wr
         interrupted,
         stopped,
     })
+}
+
+/// What `--device optix` renders: the scene flattened for the GPU. Refuses
+/// (logged, `Err`) what the backend cannot honour at all and warns about
+/// what it renders approximately — before the banner, so a refused render
+/// never announces itself.
+#[cfg(feature = "optix")]
+type GpuScene = crust_gpu::FlatScene;
+#[cfg(not(feature = "optix"))]
+type GpuScene = std::convert::Infallible;
+
+#[allow(clippy::too_many_arguments)]
+fn optix_scene(
+    cli: &RenderArgs,
+    camera: &crust_core::Camera,
+    world: &crust_core::World,
+    lights: &crust_core::LightList,
+    volumes: &[crust_core::VolumeRegion],
+    settings: &RenderSettings,
+    aovs: &crust_core::AovRequest,
+) -> std::result::Result<GpuScene, ExitCode> {
+    let refused = [
+        (
+            !aovs.products.is_empty(),
+            "the stage's RenderProducts (AOVs)",
+        ),
+        (!settings.is_full_frame(), "a render region"),
+        (!volumes.is_empty(), "volumes"),
+        (cli.checkpoint.is_some(), "--checkpoint"),
+    ];
+    let refused: Vec<_> = refused
+        .iter()
+        .filter(|(r, _)| *r)
+        .map(|(_, what)| *what)
+        .collect();
+    if !refused.is_empty() {
+        error!(
+            "--device optix cannot render {} yet; use --device cpu",
+            refused.join(", ")
+        );
+        return Err(ExitCode::FAILURE);
+    }
+    #[cfg(not(feature = "optix"))]
+    {
+        let _ = (camera, world, lights);
+        error!("--device optix: this crust was built without the `optix` feature");
+        Err(ExitCode::FAILURE)
+    }
+    #[cfg(feature = "optix")]
+    {
+        let flat = crust_gpu::FlatScene::from_view(camera, world, lights);
+        let u = &flat.unsupported;
+        let approximated = [
+            (u.materials, "MaterialX material(s), shaded grey"),
+            (
+                u.lobes,
+                "OpenPBR subsurface / thin-film lobe(s) or scattering glass interior(s), dropped",
+            ),
+            (u.non_triangles, "curve geometry(s), dropped"),
+            (
+                u.shaped_lights,
+                "shaped or textured light(s), emitting uniformly",
+            ),
+            (
+                usize::from(u.camera),
+                "orthographic or depth-of-field camera, rendered as a pinhole",
+            ),
+            (usize::from(u.cutouts), "cutout materials, rendered opaque"),
+            (
+                usize::from(u.motion),
+                "moving geometry, rendered at shutter open",
+            ),
+            (
+                u.textures,
+                "texture(s) not resident (streamed .tx, Ptex), reading their fallback",
+            ),
+            (
+                u.preview_extras,
+                "UsdPreviewSurface cutout(s) or non-st chart(s), ignored",
+            ),
+        ];
+        for (n, what) in approximated {
+            if n > 0 {
+                warn!("--device optix: {n} {what}");
+            }
+        }
+        Ok(flat)
+    }
+}
+
+/// The render on the GPU, as a [`crust_core::Rendered`] the rest of
+/// `render_and_write` writes like a CPU one.
+fn optix_render(
+    flat: &GpuScene,
+    settings: &RenderSettings,
+) -> std::result::Result<crust_core::Rendered, ExitCode> {
+    #[cfg(not(feature = "optix"))]
+    {
+        let _ = settings;
+        match *flat {}
+    }
+    #[cfg(feature = "optix")]
+    {
+        let (w, h) = settings.get_dimensions();
+        let spp = settings.samples_per_pixel();
+        let launch = crust_gpu::optix::Launch {
+            width: w as u32,
+            height: h as u32,
+            spp,
+            max_depth: settings.max_depth(),
+            seed: settings.frame() as u32,
+            clamp: settings.indirect_clamp(),
+            pixel_span: flat.pixel_span(w as u32, h as u32),
+        };
+        let buffer = crust_gpu::optix::render(flat, launch).map_err(|e| {
+            error!("--device optix: {e}");
+            ExitCode::FAILURE
+        })?;
+        Ok(crust_core::Rendered {
+            buffer,
+            film: None,
+            rays: crust_core::RayStats {
+                camera_rays: (w * h) as u64 * u64::from(spp),
+                ..Default::default()
+            },
+            outcome: crust_core::RenderOutcome::Completed,
+        })
+    }
 }
 
 #[cfg(test)]

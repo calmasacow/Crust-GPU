@@ -721,7 +721,83 @@ pub(crate) enum PrimNode {
     Curve(CurvePrim),
 }
 
+/// Sphere and tube tessellation density: `SEGMENTS` around, `SEGMENTS / 2`
+/// pole to pole. 128 keeps a sphere's area within 0.1% of `4πr²` and its
+/// silhouette within 0.03% of `r`; at 64 the 0.3% area deficit of a sphere
+/// light showed as a measurable bias in a converged GPU render.
+const SEGMENTS: usize = 128;
+
 impl PrimNode {
+    /// The shape as triangles (outward winding) with per-vertex outward
+    /// normals, for a host that rasterises or traces triangles elsewhere
+    /// ([`crate::Scene::visit_with_normals`]). Curves give nothing.
+    pub(crate) fn tessellate(&self, out: &mut dyn FnMut([Vec3A; 3], [Vec3A; 3])) {
+        use std::f32::consts::{PI, TAU};
+        let ring = |i: usize| {
+            let phi = TAU * i as f32 / SEGMENTS as f32;
+            (phi.cos(), phi.sin())
+        };
+        // Two triangles per quad a-b-c-d (counter-clockwise seen from outside).
+        // A quad's two triangles, less one collapsed at a sphere's pole (two
+        // corners equal to rounding: the area test is relative to the quad).
+        let mut quad = |p: [Vec3A; 4], n: [Vec3A; 4]| {
+            let scale = (p[2] - p[0]).length_squared() + (p[3] - p[1]).length_squared();
+            for [i, j, k] in [[0, 1, 2], [0, 2, 3]] {
+                if (p[j] - p[i]).cross(p[k] - p[i]).length() > 1e-6 * scale {
+                    out([p[i], p[j], p[k]], [n[i], n[j], n[k]]);
+                }
+            }
+        };
+        match self {
+            PrimNode::Sphere(s) => {
+                let rows = SEGMENTS / 2;
+                let at = |i: usize, j: usize| {
+                    let theta = PI * j as f32 / rows as f32;
+                    let (c, sn) = ring(i);
+                    Vec3A::new(theta.sin() * c, theta.cos(), theta.sin() * sn)
+                };
+                for j in 0..rows {
+                    for i in 0..SEGMENTS {
+                        let n = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                        quad(n.map(|n| s.center + s.radius * n), n);
+                    }
+                }
+            }
+            PrimNode::Disk(d) => {
+                let (t, b) = d.normal.any_orthonormal_pair();
+                let at = |i: usize| {
+                    let (c, sn) = ring(i);
+                    d.center + d.radius * (c * t + sn * b)
+                };
+                for i in 0..SEGMENTS {
+                    // Counter-clockwise about `normal`: t × b = normal.
+                    out([d.center, at(i), at(i + 1)], [d.normal; 3]);
+                }
+            }
+            PrimNode::Cylinder(c) => {
+                let (t, b) = c.axis.any_orthonormal_pair();
+                let radial = |i: usize| {
+                    let (co, sn) = ring(i);
+                    co * t + sn * b
+                };
+                let p1 = c.p0 + c.length * c.axis;
+                for i in 0..SEGMENTS {
+                    let (n0, n1) = (radial(i), radial(i + 1));
+                    quad(
+                        [
+                            c.p0 + c.radius * n0,
+                            c.p0 + c.radius * n1,
+                            p1 + c.radius * n1,
+                            p1 + c.radius * n0,
+                        ],
+                        [n0, n1, n1, n0],
+                    );
+                }
+            }
+            PrimNode::Curve(_) => {}
+        }
+    }
+
     /// Inlined into the BVH's out-of-line `scalar_hit`, which is what the
     /// traversal calls: that function, not this one, keeps the analytic and
     /// instance code out of `Bvh::hit`.
@@ -782,6 +858,68 @@ impl PrimNode {
             PrimNode::Disk(p) => p.clipped_aabb(axis, min, max),
             PrimNode::Cylinder(p) => p.clipped_aabb(axis, min, max),
             PrimNode::Curve(p) => p.clipped_aabb(axis, min, max),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tessellation_tests {
+    use super::*;
+
+    /// Every tessellated triangle winds outward (its geometric normal agrees
+    /// with the vertex normals), and the sphere's area is close to `4πr²`.
+    #[test]
+    fn tessellation_winds_outward() {
+        let mask = RayMask::ALL;
+        let prims = [
+            PrimNode::Sphere(SpherePrim {
+                center: Vec3A::new(1.0, 2.0, 3.0),
+                radius: 2.0,
+                geom_id: 0,
+                mask,
+            }),
+            PrimNode::Disk(DiskPrim {
+                center: Vec3A::ZERO,
+                normal: Vec3A::new(0.0, 0.6, 0.8),
+                radius: 1.0,
+                geom_id: 0,
+                mask,
+            }),
+            PrimNode::Cylinder(CylinderPrim {
+                p0: Vec3A::ZERO,
+                axis: Vec3A::X,
+                length: 2.0,
+                radius: 0.5,
+                geom_id: 0,
+                mask,
+            }),
+        ];
+        for p in &prims {
+            let mut area = 0.0;
+            let mut count = 0;
+            p.tessellate(&mut |[a, b, c], n| {
+                let g = (b - a).cross(c - a);
+                area += 0.5 * g.length();
+                count += 1;
+                assert!(
+                    n.iter().all(|n| g.dot(*n) > 0.0),
+                    "inward triangle in {}",
+                    match p {
+                        PrimNode::Sphere(_) => "sphere",
+                        PrimNode::Disk(_) => "disk",
+                        PrimNode::Cylinder(_) => "cylinder",
+                        PrimNode::Curve(_) => "curve",
+                    }
+                );
+            });
+            assert!(count > 0);
+            if let PrimNode::Sphere(s) = p {
+                let exact = 4.0 * std::f32::consts::PI * s.radius * s.radius;
+                assert!(
+                    (area - exact).abs() / exact < 1e-3,
+                    "sphere area {area} vs {exact}"
+                );
+            }
         }
     }
 }

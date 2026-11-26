@@ -202,6 +202,13 @@ pub trait Material: Send + Sync {
         None
     }
 
+    /// This material as a [`crate::PreviewSurface`], when it is one: what a
+    /// host that shades elsewhere (a GPU backend) reads its textured inputs
+    /// from. Nothing in the CPU integrator calls it.
+    fn as_preview_surface(&self) -> Option<&crate::PreviewSurface> {
+        None
+    }
+
     /// The albedo the `albedo` AOV reports at `rec`, for a material the
     /// integrator queries directly (one that resolves to no `OpenPBR` and no
     /// MaterialX closure). `None`, the default, is reported as 1 — OIDN's

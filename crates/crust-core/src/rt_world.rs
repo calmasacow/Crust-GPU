@@ -1711,6 +1711,38 @@ impl World {
         self.scene.visit(ids, mask, f);
     }
 
+    /// [`World::visit`] with each triangle's per-vertex shading normals and
+    /// ray mask ([`crust_rt::Scene::visit_with_normals`]).
+    pub fn visit_with_normals(
+        &self,
+        ids: std::ops::Range<u32>,
+        mask: crust_rt::RayMask,
+        f: impl FnMut(u32, crust_rt::Piece),
+        normal: impl FnMut(Option<[Vec3A; 3]>, crust_rt::RayMask, u32),
+    ) {
+        self.scene.visit_with_normals(ids, mask, f, normal);
+    }
+
+    /// The UV chart's corners of triangle `prim_id` of geometry `geom_id`, in
+    /// the kernel's vertex order (what [`World::visit_with_normals`] hands
+    /// out, a mirrored placement's swap undone), so the kernel's barycentrics
+    /// interpolate them as [`World::intersect`] does. `None` without a chart.
+    pub fn uv_corners(&self, geom_id: u32, prim_id: u32) -> Option<[[f32; 2]; 3]> {
+        let t = self.faces.get(geom_id as usize)?;
+        let [a, b, c] = t.uv.as_ref()?.corner_uvs(prim_id)?;
+        Some(if t.swapped { [a, c, b] } else { [a, b, c] })
+    }
+
+    /// Chart UV units per *world* unit on triangle `prim_id` of geometry
+    /// `geom_id`: what turns a ray cone's footprint into a texture width, as
+    /// [`World::intersect`] does (the local density over the placement's
+    /// scale). 0 without a chart or a density, which reads as point-sample.
+    pub fn uv_density(&self, geom_id: u32, prim_id: u32) -> f32 {
+        self.faces.get(geom_id as usize).map_or(0.0, |t| {
+            t.uv.as_ref().map_or(0.0, |m| m.density(prim_id) / t.scale)
+        })
+    }
+
     /// World bounds of all geometry; `None` for an empty world.
     pub fn bounds(&self) -> Option<AABB> {
         self.scene.bounds()

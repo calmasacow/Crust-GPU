@@ -50,6 +50,10 @@ pub(crate) trait PatternMaterial: Send + Sync {
     }
 
     /// [`Material::uv_primvar`].
+    fn pattern_as_preview_surface(&self) -> Option<&crate::PreviewSurface> {
+        None
+    }
+
     fn pattern_uv_primvar(&self) -> Option<&str> {
         None
     }
@@ -138,6 +142,10 @@ impl<T: PatternMaterial> Material for T {
     /// worth avoiding.
     fn uses_uv(&self) -> bool {
         true
+    }
+
+    fn as_preview_surface(&self) -> Option<&crate::PreviewSurface> {
+        self.pattern_as_preview_surface()
     }
 
     fn uv_primvar(&self) -> Option<&str> {

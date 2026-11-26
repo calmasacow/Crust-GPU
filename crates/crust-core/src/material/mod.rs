@@ -20,3 +20,9 @@ pub mod displacement;
 pub mod preview_surface;
 pub use displacement::{DispRemap, Displacement, DisplacementValue, VertexCtx, VertexField};
 pub use preview_surface::PreviewSurface;
+
+/// Zeltner's sheen LTC table (OpenPBR's fuzz), `[α][cosθo]` on
+/// `FUZZ_LTC_N × FUZZ_LTC_N` steps, each `[a⁻¹, b⁻¹, R]`: what a device
+/// backend uploads to evaluate the fuzz exactly as the CPU does.
+pub const FUZZ_LTC_N: usize = ltc_sheen_table::N;
+pub static FUZZ_LTC_TABLE: &[[f32; 3]] = &ltc_sheen_table::LTC_SHEEN_VOLUME;

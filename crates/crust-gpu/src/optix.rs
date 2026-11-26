@@ -1,0 +1,204 @@
+//! The OptiX backend: hands a [`FlatScene`] to the C++ shim
+//! (`device/shim.cpp`) and returns the mean of `spp` samples per pixel.
+use crate::FlatScene;
+use crate::scene::{
+    ENV_H, ENV_W, GpuDistant, GpuLevel, GpuMaterial, GpuTexInput, GpuTexture, GpuTile, GpuTriangle,
+};
+use crust_core::{Buffer, Vec3A};
+use std::ffi::c_char;
+
+static MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernel.optixir"));
+
+/// A borrowed slice as the shim reads it (`SLICE` in `device/shared.h`).
+#[repr(C)]
+struct Slice<T> {
+    ptr: *const T,
+    len: u32,
+}
+
+fn slice<T>(v: &[T], what: &str) -> Result<Slice<T>, String> {
+    Ok(Slice {
+        ptr: if v.is_empty() {
+            std::ptr::null()
+        } else {
+            v.as_ptr()
+        },
+        len: u32::try_from(v.len()).map_err(|_| format!("too many {what}"))?,
+    })
+}
+
+/// `CrustOptixScene` in `device/shared.h`, field for field.
+#[repr(C)]
+struct CScene {
+    tris: Slice<GpuTriangle>,
+    mats: Slice<GpuMaterial>,
+    emitters: Slice<u32>,
+    emitter_cdf: Slice<f32>,
+    tri_pmf: Slice<f32>,
+    env: Slice<f32>,
+    env_marginal: Slice<f32>,
+    env_conditional: Slice<f32>,
+    env_pdf_uv: Slice<f32>,
+    distant: Slice<GpuDistant>,
+    fuzz_ltc: Slice<f32>,
+    texels: Slice<f32>,
+    levels: Slice<GpuLevel>,
+    tiles: Slice<GpuTile>,
+    textures: Slice<GpuTexture>,
+    inputs: Slice<GpuTexInput>,
+    p_emitters: f32,
+    p_infinite: f32,
+    env_w: u32,
+    env_h: u32,
+    cam: [[f32; 3]; 4],
+    width: u32,
+    height: u32,
+    spp: u32,
+    max_depth: u32,
+    seed: u32,
+    clamp: f32,
+    pixel_span: f32,
+    module: *const c_char,
+    module_len: u64,
+}
+
+#[allow(unsafe_code)] // the shim's one entry point, called once below
+unsafe extern "C" {
+    fn crust_optix_render(s: *const CScene, out: *mut f32, err: *mut c_char, err_len: usize)
+    -> i32;
+}
+
+#[allow(unsafe_code)] // the shim's host copy of the device sampler
+unsafe extern "C" {
+    fn crust_qmc_probe(
+        x: i32,
+        y: i32,
+        frame: i32,
+        sample: i32,
+        keys: *const i32,
+        n: u32,
+        out: *mut u32,
+    );
+}
+
+/// The device sampler (`device/qmc.h`) run on the host: the 4D
+/// `draw_sample` and first `draw_rnd` of domain `keys` (from the root) at
+/// pixel `(x, y)`, `frame`, `sample`. What pins it to openqmc-rs.
+pub fn qmc_probe(x: i32, y: i32, frame: i32, sample: i32, keys: &[i32]) -> ([u32; 4], u32) {
+    let mut out = [0u32; 5];
+    // SAFETY: `keys` is read for its length, `out` holds the five words the
+    // shim writes; nothing is kept past the call.
+    #[allow(unsafe_code)]
+    unsafe {
+        crust_qmc_probe(
+            x,
+            y,
+            frame,
+            sample,
+            keys.as_ptr(),
+            keys.len() as u32,
+            out.as_mut_ptr(),
+        )
+    };
+    ([out[0], out[1], out[2], out[3]], out[4])
+}
+
+/// What one OptiX render takes besides the scene.
+#[derive(Clone, Copy, Debug)]
+pub struct Launch {
+    pub width: u32,
+    pub height: u32,
+    pub spp: u32,
+    pub max_depth: u32,
+    pub seed: u32,
+    /// The indirect clamp (`RenderSettings::indirect_clamp`); `None` is
+    /// the unbiased estimator.
+    pub clamp: Option<f32>,
+    /// `Camera::pixel_span` for ray-cone texture filtering, as the CPU uses
+    /// it with `CRUST_RAY_CONES` on (the default); 0 point-samples.
+    pub pixel_span: f32,
+}
+
+/// Render `flat` on the first CUDA device: rows bottom-up, as a CPU
+/// render's [`Buffer`] holds them. `Err` carries the CUDA/OptiX message
+/// (no device, no driver, a module that failed to compile).
+pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
+    let (w, h) = (launch.width as usize, launch.height as usize);
+    if w == 0 || h == 0 {
+        return Err("nothing to render: an empty image".into());
+    }
+    let l = &flat.lights;
+    let scene = CScene {
+        tris: slice(&flat.triangles, "triangles")?,
+        mats: slice(&flat.materials, "materials")?,
+        emitters: slice(&l.emitters, "emitters")?,
+        emitter_cdf: slice(&l.emitter_cdf, "emitters")?,
+        tri_pmf: slice(&l.tri_pmf, "triangles")?,
+        env: slice(bytemuck::cast_slice(&l.env), "texels")?,
+        env_marginal: slice(&l.env_marginal, "rows")?,
+        env_conditional: slice(&l.env_conditional, "texels")?,
+        env_pdf_uv: slice(&l.env_pdf_uv, "texels")?,
+        distant: slice(&l.distant, "distant lights")?,
+        fuzz_ltc: slice(bytemuck::cast_slice(crust_core::FUZZ_LTC_TABLE), "table")?,
+        texels: slice(bytemuck::cast_slice(&flat.textures.texels), "texels")?,
+        levels: slice(&flat.textures.levels, "levels")?,
+        tiles: slice(&flat.textures.tiles, "tiles")?,
+        textures: slice(&flat.textures.textures, "textures")?,
+        inputs: slice(&flat.textures.inputs, "texture inputs")?,
+        p_emitters: l.p_emitters,
+        p_infinite: l.p_infinite,
+        env_w: ENV_W as u32,
+        env_h: ENV_H as u32,
+        cam: flat.camera,
+        width: launch.width,
+        height: launch.height,
+        spp: launch.spp.max(1),
+        max_depth: launch.max_depth,
+        seed: launch.seed,
+        clamp: launch.clamp.unwrap_or(0.0),
+        pixel_span: launch.pixel_span,
+        module: MODULE.as_ptr().cast(),
+        module_len: MODULE.len() as u64,
+    };
+    let mut rgba = vec![0.0f32; w * h * 4];
+    let mut err = [0 as c_char; 512];
+    // SAFETY: every `Slice` in `scene` borrows a live slice of `flat` with
+    // its own length (`env` counts floats: ENV_W*ENV_H RGB triples, or 0),
+    // `tri_pmf` matches `tris` and every index in `emitters` is a triangle
+    // (`FlatScene::build_lights`); `rgba` holds the w*h float4s the shim
+    // writes; `err` is NUL-terminated by the shim's snprintf within its
+    // length. The shim keeps no pointer past the call.
+    #[allow(unsafe_code)]
+    let code =
+        unsafe { crust_optix_render(&scene, rgba.as_mut_ptr(), err.as_mut_ptr(), err.len()) };
+    if code != 0 {
+        let msg: Vec<u8> = err
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        return Err(String::from_utf8_lossy(&msg).into_owned());
+    }
+    let mut buf = Buffer::new(w, h);
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        let c = Vec3A::new(px[0], px[1], px[2]) / px[3].max(1.0);
+        buf.set_pixel(i % w, i / w, c);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The Rust mirror of `CrustOptixScene` lays out as the C one does
+    /// (offsets printed by g++ from `device/shared.h`, whose size the C side
+    /// pins with a `static_assert`).
+    #[test]
+    fn scene_layout_matches_c() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(super::CScene, cam), 272);
+        assert_eq!(offset_of!(super::CScene, width), 320);
+        assert_eq!(offset_of!(super::CScene, clamp), 340);
+        assert_eq!(offset_of!(super::CScene, module), 352);
+        assert_eq!(size_of::<super::CScene>(), 368);
+    }
+}

@@ -20,6 +20,7 @@ graph TD
     jit["crust-jit<br/><i>Cranelift JIT for crust-mtlx programs</i>"]
     nn["crust-nn<br/><i>tiny networks: hash grid, MLP, Adam</i>"]
     utils["utils<br/><i>sampling warps, MIS heuristics</i>"]
+    gpu["crust-gpu<br/><i>flat scene for device backends; OptiX (feature)</i>"]
     oqmc["openqmc-rs<br/><i>QMC samplers (crates.io)</i>"]
     moho["moho<br/><i>scene index over openusd (Hydra 2.0)</i>"]
     usd["openusd + openusd-schemas<br/><i>through moho's re-exports</i>"]
@@ -29,6 +30,8 @@ graph TD
 
     render --> core
     render --> assets
+    render -. "feature optix" .-> gpu
+    gpu --> core
     assets --> core
     assets --> ptex
     core --> rt
@@ -52,6 +55,7 @@ graph TD
 | `crust-nn` | tiny, bit-deterministic networks: the multi-resolution hash grid, dense layers, sigmoid cross-entropy, Adam, gradient checking (what `neural` light selection learns visibility with) | crust types, threads (the caller maps a batch's chunks) and random numbers (the caller draws them) |
 | `crust-core` | the render delegate's scene side (`scene/hydra/`: `SceneDelegate` over a host's Moho index) and the batch host (`scene/usd_import/`), `Scene`, `Renderer`, integrator, materials, lights, volumes, guiding, colour management (the OCIO config, every transfer curve), stats/profile, the diagnostic (`diagnostic/`: phases, trials, the `crust-diagnostic/1` report and its Markdown), the light path inspector (`inspect/`: the `crust-light-paths/1` report) | image, texture and IES decoding; UI |
 | `crust-assets` | every file decoder (EXR, PNG/HDR, Ptex, IES, `.tx`), the tile caches, `maketx` | the integrator |
+| `crust-gpu` | the scene flattened to `#[repr(C)]` buffers a device uploads as-is (`FlatScene`: triangles with shading normals and ray masks, OpenPBR base-slab records, light sampling tables); behind feature `optix`, the OptiX backend (`device/`: CUDA kernel, C++ host shim, one FFI call) | the CPU integrator; vendor APIs outside `optix` |
 | `crust-render` | lib + bin. The library (`lib.rs`): the scene flags and the CLI's import-and-check policy (`load_scene`, `apply_scene_overrides`, `check_scene`, `select_products`), the product writer (`products.rs`). The binary (`main.rs`): argument parsing, logging, progress bar, writing EXR + PNG, printing and saving the diagnostic's and the light path inspector's reports, exit codes | decoding anything |
 | `utils` | stateless math: warps, `power_heuristic`, `luminance` / `Luma`, `align_to_normal` | everything |
 
