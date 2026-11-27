@@ -172,7 +172,7 @@ fn the_device_closure_matches_resolved_closure() {
                 c.program.consts.len() + c.program.ops.len(),
                 c.closures.nodes.len()
             );
-            let enc = match crust_gpu::mtlx::EncodedClosures::new(&c.closures) {
+            let enc = match crust_gpu::mtlx::EncodedClosures::new(&c.closures, &c.program) {
                 Ok(e) => e,
                 Err(why) => {
                     refused.push(format!("{} {why:?}", node.name));

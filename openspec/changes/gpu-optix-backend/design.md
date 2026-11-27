@@ -113,6 +113,8 @@ orders of magnitude above. Measured on an RTX 5080 (128×96, `--indirect-clamp 0
 | materialx_basic (layered dielectric, conductor, mix, images; 512 spp) | 1.03e-5 | 2.46e-4 | (0.35089, 0.25987, 0.34010) / (0.35086, 0.25985, 0.34008) |
 | materialx_surfaces less its volume (OpenPBR, standard, glTF; 512 spp) | 1.34e-2 | 1.84e-2 | (0.8763, 0.8692, 0.9384) / (0.8759, 0.8682, 0.9373) |
 | materialx_emissive (EDFs found by bounces; 512 spp) | 9.86e-3 | 9.95e-3 | (2.5950, 1.9017, 1.1135) / (2.5945, 1.9014, 1.1134) |
+| materialx_subsurface (random-walk skin, marble, jade; 1024 spp) | 1.07e-3 | 2.63e-3 | (0.4706, 0.5047, 0.4828) / (0.4707, 0.5050, 0.4829) |
+| materialx_surfaces with its absorbing ruby (512 spp) | 1.82e-2 | 3.04e-2 | (0.8561, 0.8088, 0.8782) / (0.8562, 0.8083, 0.8777) |
 | glass (thick, dispersive, thin pane; 1024 spp) | 5.87e-4 | 9.33e-4 | (0.6254, 0.4716, 0.3588) / (0.6243, 0.4712, 0.3590) |
 
 Speed, CLI end to end at 2048 spp with adaptive sampling off on the CPU (wall clock of
@@ -125,10 +127,10 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
 ## Known gaps
 
 - Materials: OpenPBR's base slab, coat, fuzz, transmission and emission;
-  `UsdPreviewSurface` with its textures and normal map; MaterialX with diffuse,
-  dielectric, conductor, Schlick and sheen leaves. A MaterialX material with a
-  subsurface, translucent or hair leaf, a thin film or a volume shades as grey,
-  as does one whose program needs more than 128 slots; its curves and primvars
+  `UsdPreviewSurface` with its textures and normal map; MaterialX with every
+  BSDF leaf, thin films and absorbing interiors. A MaterialX material whose
+  interior scatters shades as grey, as does one whose program needs more than
+  128 slots; its curves and primvars
   read their defaults on the device; a MaterialX cutout renders opaque; subsurface and thin-film are dropped, a
   scattering transmission interior keeps only its absorption, and
   anisotropy is ignored (isotropic GGX at the authored roughness);
@@ -142,6 +144,10 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
   driver's OptiX module, whatever the scene.
 - Lights: shaping and light textures ignored (uniform emission); light linking ignored;
   the dome resampled at a fixed resolution, nearest texel.
+- Subsurface walks diverge: one thread walks hundreds of steps while its warp
+  waits. materialx_subsurface renders in 1.38 s on the GPU against 0.76 s on
+  the CPU at 1024 spp. A wavefront split (walks queued and run as their own
+  launch) is the fix.
 - Transmission interiors don't nest: a path inside one glass ignores a second
   glass's front face rather than tracking an enclosure stack.
 - Output: beauty only (no AOVs, no light path expressions, no region), no adaptive

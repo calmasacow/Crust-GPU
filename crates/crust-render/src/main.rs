@@ -1612,7 +1612,7 @@ fn optix_scene(
         let approximated = [
             (
                 u.materials,
-                "MaterialX material(s) with a subsurface, translucent or hair leaf, a thin film or a volume, shaded grey",
+                "MaterialX material(s) with a scattering interior volume or more than 128 program slots, shaded grey",
             ),
             (
                 u.lobes,

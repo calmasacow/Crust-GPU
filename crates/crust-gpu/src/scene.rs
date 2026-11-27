@@ -148,7 +148,9 @@ pub struct GpuMtlx {
     pub n_emission: u32,
     pub thin_walled: u32,
     pub can_emit: u32,
-    pub _pad: [u32; 2],
+    /// The interior volume's absorption slot; `u32::MAX` for none.
+    pub absorption: u32,
+    pub _pad: u32,
 }
 
 /// Every MaterialX material the device shades, pooled. Node, op and slot
@@ -233,8 +235,8 @@ pub struct GpuDistant {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unsupported {
     /// Geometries whose material the device cannot shade — a MaterialX one
-    /// with a subsurface, translucent or hair leaf, a thin film, a volume or
-    /// more slots than the device holds: shaded as the default grey.
+    /// with an interior volume that scatters, or more slots than the device
+    /// holds: shaded as the default grey.
     pub materials: usize,
     /// Curves: dropped. (Spheres, disks and tubes arrive tessellated.)
     pub non_triangles: usize,
@@ -521,7 +523,7 @@ impl FlatScene {
                 ..Default::default()
             };
         };
-        let Ok(closures) = crate::mtlx::EncodedClosures::new(m.closures()) else {
+        let Ok(closures) = crate::mtlx::EncodedClosures::new(m.closures(), m.program()) else {
             return grey(self);
         };
         let textures = &mut self.textures;
@@ -560,7 +562,8 @@ impl FlatScene {
             n_emission: closures.emission.len() as u32,
             thin_walled: closures.thin_walled,
             can_emit: u32::from(crust_core::Material::may_emit(m)),
-            _pad: [0; 2],
+            absorption: closures.absorption,
+            _pad: 0,
         });
         // An op's immediate index is the material's own; pool them.
         let first_imm = x.imms.len() as u32;

@@ -245,6 +245,22 @@ mod optix {
         matches_cpu("materialx_emissive.usda", 128, 72, 512);
     }
 
+    /// The whole MaterialX surfaces scene, its glTF ruby's Beer-Lambert
+    /// volume included: a MaterialX interior that absorbs.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn materialx_volume_absorption() {
+        matches_cpu("materialx_surfaces.usda", 128, 80, 512);
+    }
+
+    /// MaterialX subsurface and translucent leaves: random walks through
+    /// each object's own geometry (jade, skin, marble).
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn materialx_subsurface() {
+        matches_cpu("materialx_subsurface.usda", 128, 72, 1024);
+    }
+
     /// A rect light: emitter NEE and its bounce-side MIS twin.
     #[test]
     #[ignore = "needs an NVIDIA GPU with OptiX"]

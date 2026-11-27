@@ -12,14 +12,8 @@ mod optix {
     use std::process::Command;
 
     pub fn build() {
-        for f in [
-            "device/kernel.cu",
-            "device/shim.cpp",
-            "device/shared.h",
-            "device/params.h",
-        ] {
-            println!("cargo:rerun-if-changed={f}");
-        }
+        // The directory, so a new header is tracked without being listed.
+        println!("cargo:rerun-if-changed=device");
         println!("cargo:rerun-if-env-changed=OPTIX_ROOT");
         println!("cargo:rerun-if-env-changed=CUDA_PATH");
         let cuda = PathBuf::from(env::var("CUDA_PATH").unwrap_or_else(|_| "/opt/cuda".into()));

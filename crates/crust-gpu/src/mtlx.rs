@@ -304,6 +304,8 @@ pub struct MxNode {
     pub p: [u32; 5],
     pub film_thickness: u32,
     pub film_ior: u32,
+    /// A hair leaf's last four slots.
+    pub q: [u32; 4],
 }
 
 /// `MxEmission`: an EDF term, `f0 = NONE` without a falloff.
@@ -324,25 +326,48 @@ pub struct EncodedClosures {
     pub root: u32,
     pub emission: Vec<MxEmission>,
     pub thin_walled: u32,
+    /// An absorbing interior volume's absorption slot; `NONE` without one.
+    pub absorption: u32,
 }
 
 /// What keeps a MaterialX material off the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// A `subsurface_bsdf`, `translucent_bsdf` or `chiang_hair_bsdf` leaf.
-    Leaf(&'static str),
-    /// A thin film on a specular leaf.
-    ThinFilm,
-    /// An interior volume (VDF).
-    Volume,
+    /// An interior volume that scatters (an absorbing one is taken).
+    ScatteringVolume,
 }
 
 impl EncodedClosures {
-    pub fn new(c: &crust_core::mtlx::Closures) -> Result<EncodedClosures, Refused> {
+    /// `c`, whose slots `program` fills. The program decides one thing
+    /// here: whether an interior volume scatters (a slot that is not a
+    /// constant zero counts as scattering).
+    pub fn new(
+        c: &crust_core::mtlx::Closures,
+        program: &crust_core::mtlx::Program,
+    ) -> Result<EncodedClosures, Refused> {
+        let scattering_is_zero = |slot: u32| {
+            let n = program.consts.len();
+            let v = match (slot as usize).checked_sub(n) {
+                None => program.consts.get(slot as usize).copied(),
+                Some(i) => match program.ops.get(i) {
+                    Some(Op::Const(v)) => Some(*v),
+                    _ => None,
+                },
+            };
+            v.is_some_and(|v| v.v[..v.arity.max(1) as usize].iter().all(|x| *x == 0.0))
+        };
         use crust_core::mtlx::{Bsdf, Closure, DiffuseModel, ScatterMode, SheenMode};
-        if c.volume.is_some() {
-            return Err(Refused::Volume);
-        }
+        // An interior that only absorbs is Beer-Lambert along the path, as
+        // a native glass's is; one that scatters needs free flights the
+        // device does not take. Decided on the slots' constants: a volume
+        // whose scattering is computed per hit is refused.
+        let absorption = match &c.volume {
+            None => NONE,
+            Some(v) => match scattering_is_zero(v.scattering) {
+                true => v.absorption,
+                false => return Err(Refused::ScatteringVolume),
+            },
+        };
         let mode = |m: &ScatterMode| match m {
             ScatterMode::R => 0,
             ScatterMode::T => 1,
@@ -365,7 +390,11 @@ impl EncodedClosures {
                     o.normal = leaf.normal.unwrap_or(NONE);
                     o.tangent = leaf.tangent.unwrap_or(NONE);
                     o.rotation = leaf.rotation.unwrap_or(NONE);
-                    let film = |f: &Option<crust_core::mtlx::ThinFilm>| f.is_some();
+                    let film = |o: &mut MxNode, f: &Option<crust_core::mtlx::ThinFilm>| {
+                        if let Some(t) = f {
+                            (o.film_thickness, o.film_ior) = (t.thickness, t.ior);
+                        }
+                    };
                     match &leaf.bsdf {
                         Bsdf::Diffuse {
                             model,
@@ -388,9 +417,7 @@ impl EncodedClosures {
                             thin_film,
                             ..
                         } => {
-                            if film(thin_film) {
-                                return Err(Refused::ThinFilm);
-                            }
+                            film(&mut o, thin_film);
                             o.bsdf = 1;
                             o.sub = mode(m);
                             o.p[..3].copy_from_slice(&[*tint, *ior, *roughness]);
@@ -401,9 +428,7 @@ impl EncodedClosures {
                             roughness,
                             thin_film,
                         } => {
-                            if film(thin_film) {
-                                return Err(Refused::ThinFilm);
-                            }
+                            film(&mut o, thin_film);
                             o.bsdf = 2;
                             o.p[..3].copy_from_slice(&[*ior, *extinction, *roughness]);
                         }
@@ -416,9 +441,7 @@ impl EncodedClosures {
                             mode: m,
                             thin_film,
                         } => {
-                            if film(thin_film) {
-                                return Err(Refused::ThinFilm);
-                            }
+                            film(&mut o, thin_film);
                             o.bsdf = 3;
                             o.sub = mode(m);
                             o.p = [*color0, *color82, *color90, *exponent, *roughness];
@@ -432,7 +455,33 @@ impl EncodedClosures {
                             o.sub = u32::from(*m == SheenMode::Zeltner);
                             o.p[..2].copy_from_slice(&[*color, *roughness]);
                         }
-                        other => return Err(Refused::Leaf(other.category())),
+                        Bsdf::Subsurface {
+                            color,
+                            radius,
+                            anisotropy,
+                        } => {
+                            o.bsdf = 6;
+                            o.p[..3].copy_from_slice(&[*color, *radius, *anisotropy]);
+                        }
+                        Bsdf::Hair {
+                            tint_r,
+                            tint_tt,
+                            tint_trt,
+                            ior,
+                            roughness_r,
+                            roughness_tt,
+                            roughness_trt,
+                            cuticle_angle,
+                            absorption,
+                        } => {
+                            o.bsdf = 7;
+                            o.p = [*tint_r, *tint_tt, *tint_trt, *ior, *roughness_r];
+                            o.q = [*roughness_tt, *roughness_trt, *cuticle_angle, *absorption];
+                        }
+                        Bsdf::Translucent { color } => {
+                            o.bsdf = 5;
+                            o.p[0] = *color;
+                        }
                     }
                 }
                 Closure::Layer { top, base } => {
@@ -470,6 +519,7 @@ impl EncodedClosures {
                 })
                 .collect(),
             thin_walled: c.thin_walled.unwrap_or(NONE),
+            absorption,
         })
     }
 }

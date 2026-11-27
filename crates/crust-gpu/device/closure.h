@@ -15,7 +15,7 @@
 // ---- Encoded closures (`crust_gpu::mtlx::EncodedClosures`) ----------------
 // Kinds of node and leaf; slot fields name `Program` slots (~0: absent).
 enum MxNodeKind : uint32_t { MXN_LEAF, MXN_LAYER, MXN_MIX, MXN_ADD, MXN_MULTIPLY, MXN_EMPTY };
-enum MxBsdfKind : uint32_t { MXB_DIFFUSE, MXB_DIELECTRIC, MXB_CONDUCTOR, MXB_SCHLICK, MXB_SHEEN };
+enum MxBsdfKind : uint32_t { MXB_DIFFUSE, MXB_DIELECTRIC, MXB_CONDUCTOR, MXB_SCHLICK, MXB_SHEEN, MXB_TRANSLUCENT, MXB_SUBSURFACE, MXB_HAIR };
 enum MxMode : uint32_t { MXM_R, MXM_T, MXM_RT };
 
 struct MxNode {
@@ -27,6 +27,7 @@ struct MxNode {
     uint32_t weight, normal, tangent, rotation;
     uint32_t p[5];  // the BSDF's slots, in `Bsdf`'s field order
     uint32_t film_thickness, film_ior;
+    uint32_t q[4];  // a hair leaf's last four slots
 };
 
 struct MxEmission { uint32_t color, weight, f0, f90, exponent; };  // f0 = ~0: no falloff
@@ -264,10 +265,105 @@ MX_FN C3 hoffman_schlick(float cosv, C3 f0, C3 f82, C3 f90, float e) {
     return c3lerp(f0, f90, powf(1.f - x, e)) - a * (x * y6);
 }
 
-// A leaf's Fresnel (`mx::Fresnel`, without its thin film: reported unsupported).
+// A leaf's Fresnel (`mx::Fresnel`), its Airy thin film when `film_d > 0`.
 enum MxFresnelKind : uint32_t { MXF_DIEL, MXF_COND, MXF_SCHLICK };
-struct MxFresnel { uint32_t kind; C3 a, b, c; float ior, exponent, tir; };
+struct MxFresnel { uint32_t kind; C3 a, b, c; float ior, exponent, tir, film_d, film_ior; };
+
+// ---- Airy thin film (mx.rs `Fresnel::airy`, MaterialX's GLSL) -----------
+MX_FN C3 c3pow(C3 v, float e) { return c3(powf(v.x, e), powf(v.y, e), powf(v.z, e)); }
+MX_FN void fresnel_diel_pol(float cosv, float ior, float& rp, float& rs) {
+    float c2 = sq(clampf(cosv, 0.f, 1.f)), s2 = 1.f - c2;
+    float t0 = mx_fmax(ior * ior - s2, 0.f), t1 = t0 + c2, t2 = 2.f * sqrtf(t0) * cosv;
+    rs = (t1 - t2) / (t1 + t2);
+    float t3 = c2 * t0 + s2 * s2, t4 = t2 * s2;
+    rp = rs * (t3 - t4) / (t3 + t4);
+}
+MX_FN void fresnel_cond_pol(float cosv, C3 n, C3 k, C3& rp, C3& rs) {
+    float c2 = sq(clampf(cosv, 0.f, 1.f)), s2 = 1.f - c2;
+    C3 n2 = n * n, k2 = k * k, t0 = n2 - k2 - c3s(s2);
+    C3 ab = c3pow(t0 * t0 + 4.f * n2 * k2, 0.5f);
+    C3 t1 = ab + c3s(c2), a = c3pow(cmax(0.5f * (ab + t0), c3s(0.f)), 0.5f);
+    C3 t2 = 2.f * a * cosv;
+    rs = (t1 - t2) / (t1 + t2);
+    C3 t3 = c2 * ab + c3s(s2 * s2), t4 = t2 * s2;
+    rp = rs * (t3 - t4) / (t3 + t4);
+}
+MX_FN void cond_phase_pol(float cosv, float eta1, C3 eta2, C3 kappa2, C3& phi_p, C3& phi_s) {
+    C3 k2 = kappa2 / eta2, s2 = c3s(1.f - cosv * cosv);
+    C3 a = eta2 * eta2 * (c3s(1.f) - k2 * k2) - eta1 * eta1 * s2;
+    C3 q = (2.f * eta2 * eta2 * k2);
+    C3 b = c3pow(a * a + q * q, 0.5f);
+    C3 u = c3pow(cmax((a + b) * 0.5f, c3s(0.f)), 0.5f), v = c3pow(cmax((b - a) * 0.5f, c3s(0.f)), 0.5f);
+    C3 ys = 2.f * eta1 * v * cosv, xs = u * u + v * v - c3s(sq(eta1 * cosv));
+    phi_s = c3(atan2f(ys.x, xs.x), atan2f(ys.y, xs.y), atan2f(ys.z, xs.z));
+    C3 yp = 2.f * eta1 * eta2 * eta2 * cosv * (2.f * k2 * u - (c3s(1.f) - k2 * k2) * v);
+    C3 t = eta2 * eta2 * (c3s(1.f) + k2 * k2) * cosv;
+    C3 xp = t * t - eta1 * eta1 * (u * u + v * v);
+    phi_p = c3(atan2f(yp.x, xp.x), atan2f(yp.y, xp.y), atan2f(yp.z, xp.z));
+}
+MX_FN C3 eval_sensitivity(float opd, C3 shift) {
+    float phase = 2.f * MX_PI * opd;
+    C3 val = c3(5.4856e-13f, 4.4201e-13f, 5.2481e-13f), pos = c3(1.6810e+06f, 1.7953e+06f, 2.2084e+06f);
+    C3 var = c3(4.3278e+09f, 9.3046e+09f, 6.6121e+09f);
+    C3 arg = pos * phase + shift, ex = -var * phase * phase;
+    C3 xyz = val * c3pow(2.f * MX_PI * var, 0.5f) * c3(cosf(arg.x), cosf(arg.y), cosf(arg.z)) *
+             c3(expf(ex.x), expf(ex.y), expf(ex.z));
+    xyz.x += 9.7470e-14f * sqrtf(2.f * MX_PI * 4.5282e+09f) * cosf(2.2399e+06f * phase + shift.x) *
+             expf(-4.5282e+09f * phase * phase);
+    return xyz * (1.f / 1.0685e-7f);
+}
+MX_FN C3 f0_to_ior3(C3 f0) {
+    C3 s = c3pow(cclamp(f0, 0.01f, 0.99f), 0.5f);
+    return (c3s(1.f) + s) / (c3s(1.f) - s);
+}
+MX_FN C3 fresnel_airy(const MxFresnel& f, float cosv) {
+    const float eta1 = 1.f, PI_ = MX_PI;
+    float eta2 = mx_fmax(f.film_ior, eta1);
+    C3 eta3, kappa3;
+    bool schlick = f.kind == MXF_SCHLICK;
+    if (f.kind == MXF_DIEL) { eta3 = c3s(f.ior); kappa3 = c3s(0.f); }
+    else if (f.kind == MXF_COND) { eta3 = f.a; kappa3 = f.b; }
+    else { eta3 = f0_to_ior3(f.a); kappa3 = c3s(0.f); }
+    float cos_t2 = 1.f - (1.f - sq(cosv)) * sq(eta1 / eta2), cos_t = sqrtf(mx_fmax(cos_t2, 0.f));
+    float r12p, r12s;
+    fresnel_diel_pol(cosv, eta2 / eta1, r12p, r12s);
+    if (cos_t <= 0.f) { r12p = 1.f; r12s = 1.f; }
+    float t121p = 1.f - r12p, t121s = 1.f - r12s;
+    C3 r23p, r23s;
+    if (schlick) { C3 fs = hoffman_schlick(cos_t, f.a, f.b, f.c, f.exponent); r23p = r23s = 0.5f * fs; }
+    else fresnel_cond_pol(cos_t, eta3 / c3s(eta2), kappa3 / c3s(eta2), r23p, r23s);
+    float cos_b = cosf(atanf(eta2 / eta1));
+    float phi21p = cosv < cos_b ? 0.f : PI_, phi21s = PI_;
+    C3 phi23p, phi23s;
+    if (schlick) {
+        C3 p = c3(eta3.x < eta2 ? PI_ : 0.f, eta3.y < eta2 ? PI_ : 0.f, eta3.z < eta2 ? PI_ : 0.f);
+        phi23p = phi23s = p;
+    } else cond_phase_pol(cos_t, eta2, eta3, kappa3, phi23p, phi23s);
+    C3 r123p = c3pow(cmax(r12p * r23p, c3s(0.f)), 0.5f), r123s = c3pow(cmax(r12s * r23s, c3s(0.f)), 0.5f);
+    float opd = 2.f * eta2 * cos_t * f.film_d * 1.0e-9f;
+    C3 i = c3s(0.f);
+    C3 rs = (sq(t121p) * r23p) / (c3s(1.f) - r12p * r23p);
+    i = i + (c3s(r12p) + rs);
+    C3 cm = rs - c3s(t121p);
+    for (int m = 1; m <= 2; ++m) {
+        cm = cm * r123p;
+        i = i + cm * (2.f * eval_sensitivity(m * opd, (float)m * (phi23p + c3s(phi21p))));
+    }
+    C3 rp = (sq(t121s) * r23s) / (c3s(1.f) - r12s * r23s);
+    i = i + (c3s(r12s) + rp);
+    cm = rp - c3s(t121s);
+    for (int m = 1; m <= 2; ++m) {
+        cm = cm * r123s;
+        i = i + cm * (2.f * eval_sensitivity(m * opd, (float)m * (phi23s + c3s(phi21s))));
+    }
+    i = i * 0.5f;
+    C3 rgb = c3(2.3706743f, -0.5138850f, 0.0052982f) * i.x + c3(-0.9000405f, 1.4253036f, -0.0146949f) * i.y +
+             c3(-0.4706338f, 0.0885814f, 1.0093968f) * i.z;
+    return cclamp(rgb, 0.f, 1.f);
+}
+
 MX_FN C3 fresnel_eval(const MxFresnel& f, float cosv) {
+    if (f.film_d > 0.f) return fresnel_airy(f, cosv);
     switch (f.kind) {
         case MXF_DIEL: return c3s(diel_fresnel(cosv, f.ior));
         case MXF_COND: return cond_fresnel(cosv, f.a, f.b);
@@ -396,8 +492,163 @@ MX_FN C3 diel_refr(GGX g, const MxFresnel& fr, float eta, C3 wo, C3 wi) {
     return ft * (ggx_d(g, ht) * ggx_g2(g, c3(wi.x, wi.y, -wi.z), wo) * j / -wi.z);
 }
 
+// ---- Chiang hair (closure/hair.rs, pbrt-v3's HairBSDF) -----------------------
+struct MxHair {
+    float sin_o[4], cos_o[4];
+    C3 ap[4];
+    float ap_pdf[4], v[3], s[3], gamma_o, gamma_t, phi_o;
+};
+MX_FN float hsafe_sqrt(float x) { return sqrtf(mx_fmax(x, 0.f)); }
+MX_FN float hair_fresnel(float ci, float eta) {
+    ci = clampf(ci, 0.f, 1.f);
+    float st2 = (1.f - ci * ci) / (eta * eta);
+    if (st2 >= 1.f) return 1.f;
+    float ct = hsafe_sqrt(1.f - st2);
+    float rs = (ci - eta * ct) / (ci + eta * ct), rp = (eta * ci - ct) / (eta * ci + ct);
+    return 0.5f * (rs * rs + rp * rp);
+}
+MX_FN C3 hair_sanitize(C3 c) {
+    auto f = [](float x) { return (x >= 0.f && isfinite(x)) ? x : 0.f; };
+    return c3(f(c.x), f(c.y), f(c.z));
+}
+// `Hair::new`: `tint[3]`, `rough[3]` (variance, scale), toward local `wo`.
+MX_FN MxHair hair_new(const C3 tint[3], float ior, const float rough[3][2], float cuticle, C3 absorption, C3 wo, C3 luma) {
+    MxHair h;
+    ior = isfinite(ior) ? mx_fmax(ior, 1.f + 1e-4f) : 1.55f;
+    for (int i = 0; i < 3; ++i) {
+        auto cl = [](float x) { return isfinite(x) ? clampf(x, 0.001f, 1.f) : 0.001f; };
+        h.v[i] = cl(rough[i][0]);
+        h.s[i] = cl(rough[i][1]) * 0.62665707f;
+    }
+    float sto = clampf(wo.x, -1.f, 1.f), cto = hsafe_sqrt(1.f - sto * sto);
+    h.phi_o = atan2f(wo.z, wo.y);
+    float across = sqrtf(wo.y * wo.y + wo.z * wo.z), sgo = 0.f, cgo = 1.f;
+    if (across > 1e-7f) { sgo = clampf(-wo.y / across, -1.f, 1.f); cgo = wo.z / across; }
+    h.gamma_o = asinf(sgo);
+    float stt = sto / ior, ctt = hsafe_sqrt(1.f - stt * stt);
+    float etap = hsafe_sqrt(ior * ior - sto * sto) / mx_fmax(cto, 1e-6f);
+    float sgt = clampf(sgo / etap, -1.f, 1.f), cgt = hsafe_sqrt(1.f - sgt * sgt);
+    h.gamma_t = asinf(sgt);
+    C3 a = hair_sanitize(absorption) * (2.f * cgt / mx_fmax(ctt, 1e-6f));
+    C3 t = c3(expf(-a.x), expf(-a.y), expf(-a.z));
+    float f = hair_fresnel(cto * fabsf(cgo), ior);
+    h.ap[0] = c3s(f);
+    h.ap[1] = (1.f - f) * (1.f - f) * t;
+    h.ap[2] = h.ap[1] * t * f;
+    C3 den = cmax(c3s(1.f) - t * f, c3s(1e-6f));
+    h.ap[3] = h.ap[2] * t * f / den;
+    float lum[4], total = 0.f;
+    for (int i = 0; i < 4; ++i) {
+        h.ap[i] = h.ap[i] * hair_sanitize(tint[i < 2 ? i : 2]);
+        lum[i] = mx_fmax(luma3(luma, h.ap[i]), 0.f);
+        total += lum[i];
+    }
+    for (int i = 0; i < 4; ++i) h.ap_pdf[i] = total > 0.f ? lum[i] / total : 0.f;
+    float alpha = -(clampf(cuticle, 0.f, 1.f) * MX_PI - MX_PI / 2.f);
+    float shift[3] = {2.f * alpha, -alpha, -4.f * alpha};
+    for (int k = 0; k < 4; ++k) { h.sin_o[k] = sto; h.cos_o[k] = cto; }
+    for (int k = 0; k < 3; ++k) {
+        float sa = sinf(shift[k]), ca = cosf(shift[k]);
+        h.sin_o[k] = sto * ca - cto * sa;
+        h.cos_o[k] = fabsf(cto * ca + sto * sa);
+    }
+    return h;
+}
+MX_FN double hair_i0(double x) {
+    double val = 0.0, x2i = 1.0, ifact = 1.0, i4 = 1.0;
+    for (int i = 0; i < 10; ++i) {
+        if (i > 1) ifact *= (double)i;
+        val += x2i / (i4 * ifact * ifact);
+        x2i *= x * x;
+        i4 *= 4.0;
+    }
+    return val;
+}
+MX_FN double hair_log_i0(double x) {
+    if (x > 12.0) return x + 0.5 * (-log(2.0 * 3.141592653589793) + log(1.0 / x) + 1.0 / (8.0 * x));
+    return log(hair_i0(x));
+}
+MX_FN float hair_mp(float ci, float co, float si, float so, float v) {
+    double a = (double)ci * co / v, b = (double)si * so / v, vv = v, m;
+    if (vv <= 0.1) m = exp(hair_log_i0(a) - b - 1.0 / vv + 0.6931471805599453 + log(1.0 / (2.0 * vv)));
+    else m = (exp(-b) * hair_i0(a)) / (sinh(1.0 / vv) * 2.0 * vv);
+    return (float)m;
+}
+MX_FN float hair_phi(int p, float go, float gt) { return 2.f * p * gt - 2.f * go + p * MX_PI; }
+MX_FN float hair_logistic(float x, float s) { float e = expf(-fabsf(x) / s); return e / (s * (1.f + e) * (1.f + e)); }
+MX_FN float hair_logistic_cdf(float x, float s) { return 1.f / (1.f + expf(-x / s)); }
+MX_FN float hair_trimmed(float x, float s) {
+    return hair_logistic(x, s) / (hair_logistic_cdf(MX_PI, s) - hair_logistic_cdf(-MX_PI, s));
+}
+MX_FN float hair_np(float phi, int p, float s, float go, float gt) {
+    float d = phi - hair_phi(p, go, gt);
+    if (!isfinite(d)) return 0.f;
+    // `(d + π).rem_euclid(2π) − π`.
+    float x = fmodf(d + MX_PI, 2.f * MX_PI);
+    if (x < 0.f) x += 2.f * MX_PI;
+    return hair_trimmed(x - MX_PI, s);
+}
+// `Hair::eval`: (f / |wi.z|, pdf).
+MX_FN C3 hair_eval(const MxHair& h, C3 wi, float& pdf) {
+    pdf = 0.f;
+    float cn = fabsf(wi.z);
+    if (cn < 1e-7f) return c3s(0.f);
+    float si = clampf(wi.x, -1.f, 1.f), ci = hsafe_sqrt(1.f - si * si), phi = atan2f(wi.z, wi.y) - h.phi_o;
+    C3 sum = c3s(0.f);
+    for (int p = 0; p < 3; ++p) {
+        float mp = hair_mp(ci, h.cos_o[p], si, h.sin_o[p], h.v[p]);
+        float np = hair_np(phi, p, h.s[p], h.gamma_o, h.gamma_t);
+        sum = sum + h.ap[p] * (mp * np);
+        pdf += h.ap_pdf[p] * mp * np;
+    }
+    float mp = hair_mp(ci, h.cos_o[3], si, h.sin_o[3], h.v[2]), np = 1.f / (2.f * MX_PI);
+    sum = sum + h.ap[3] * (mp * np);
+    pdf += h.ap_pdf[3] * mp * np;
+    return sum * (1.f / cn);
+}
+MX_FN void hair_demux(float f, float& a, float& b) {
+    double fv = (double)clampf(f, 0.f, 1.f) * 4294967296.0;
+    unsigned long long v = (unsigned long long)(fv < 4294967295.0 ? fv : 4294967295.0);
+    auto compact = [](unsigned long long x) {
+        uint32_t y = (uint32_t)x & 0x55555555u;
+        y = (y ^ (y >> 1)) & 0x33333333u;
+        y = (y ^ (y >> 2)) & 0x0f0f0f0fu;
+        y = (y ^ (y >> 4)) & 0x00ff00ffu;
+        y = (y ^ (y >> 8)) & 0x0000ffffu;
+        return (float)y / 65536.f;
+    };
+    a = compact(v);
+    b = compact(v >> 1);
+}
+MX_FN bool hair_sample(const MxHair& h, float u0, float u1, float u, C3& wi) {
+    if (h.ap_pdf[0] == 0.f && h.ap_pdf[1] == 0.f && h.ap_pdf[2] == 0.f && h.ap_pdf[3] == 0.f) return false;
+    float pick, uphi;
+    hair_demux(u, pick, uphi);
+    int p = 3;
+    for (int i = 0; i < 4; ++i) {
+        if (pick < h.ap_pdf[i]) { p = i; break; }
+        pick -= h.ap_pdf[i];
+    }
+    double v = h.v[p < 2 ? p : 2], uu = mx_fmax(u0, 1e-5f);
+    double ct = 1.0 + v * log(uu + (1.0 - uu) * exp(-2.0 / v));
+    double st = sqrt(fmax(1.0 - ct * ct, 0.0)), cphi = cos(2.0 * 3.141592653589793 * (double)u1);
+    double so = h.sin_o[p], co = h.cos_o[p];
+    double sid = -ct * so + st * cphi * co;
+    float si = (float)(sid < -1.0 ? -1.0 : (sid > 1.0 ? 1.0 : sid)), ci = hsafe_sqrt(1.f - si * si);
+    float dphi;
+    if (p < 3) {
+        float s = h.s[p], k = hair_logistic_cdf(MX_PI, s) - hair_logistic_cdf(-MX_PI, s);
+        float x = -s * logf(1.f / (uphi * k + hair_logistic_cdf(-MX_PI, s)) - 1.f);
+        x = isfinite(x) ? clampf(x, -MX_PI, MX_PI) : 0.f;
+        dphi = hair_phi(p, h.gamma_o, h.gamma_t) + x;
+    } else dphi = 2.f * MX_PI * uphi;
+    float phi = h.phi_o + dphi;
+    wi = c3(si, ci * cosf(phi), ci * sinf(phi));
+    return true;
+}
+
 // ---- Prepared leaves (closure/mod.rs `Prepared`, `Lobe`) ---------------------
-enum MxLobe : uint32_t { MXL_DIFFUSE, MXL_SPECULAR, MXL_SHEEN };
+enum MxLobe : uint32_t { MXL_DIFFUSE, MXL_SPECULAR, MXL_SHEEN, MXL_TRANSLUCENT, MXL_SUBSURFACE, MXL_HAIR };
 struct MxLeaf {
     uint32_t lobe, model;  // diffuse model (0 OrenNayar, 1 Eon, 2 Burley) / scatter mode
     C3 color;              // diffuse / sheen colour
@@ -409,6 +660,9 @@ struct MxLeaf {
     GGX g;
     float eta, e_ms, renorm;
     bool thin_walled;
+    MxHair hair;              // chiang_hair_bsdf
+    C3 radius;                // subsurface
+    float anisotropy, sss_ior, sss_alpha;
     C3 weight;
     MxFrame frame;
     C3 v;
@@ -459,8 +713,56 @@ MX_FN void interface_energy(const MxWalk& w, float nv, float r, float eta, C3 rt
     albedo = rt * (1.f - f);
 }
 
-// `prepare`: one leaf at this vertex, its layering filter out.
-MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
+// The entry interface a subsurface leaf under node `id` is reached through
+// (`interface_of`): the live dielectric a layer's top leads to, IOR ≥ 1 and
+// its average alpha. False where there is none.
+MX_FN bool mx_interface_of(const MxNode* nodes, uint32_t id, const MxVal* s, float& ior, float& alpha) {
+    uint32_t stack[16];
+    int sp = 0;
+    stack[sp++] = id;
+    while (sp > 0) {
+        const MxNode& nd = nodes[stack[--sp]];
+        switch (nd.kind) {
+            case MXN_LEAF:
+                if (nd.bsdf == MXB_DIELECTRIC && s[nd.weight].v[0] > 0.f) {
+                    float i = s[nd.p[1]].v[0];
+                    ior = isfinite(i) ? mx_fmax(i, 1.f) : 1.5f;
+                    MxVal r = s[nd.p[2]];
+                    auto f = [](float a) { return isfinite(a) ? clampf(a, 1e-4f, 1.f) : 1.f; };
+                    float ax = f(r.v[0]), ay = f(r.arity >= 2 ? r.v[1] : r.v[0]);
+                    alpha = sqrtf(ax * ay);
+                    return true;
+                }
+                break;
+            case MXN_MULTIPLY:
+                if (maxe(sanitize(slot3(s, nd.slot))) > 0.f && sp < 16) stack[sp++] = nd.a;
+                break;
+            case MXN_MIX: {
+                float m = clampf(s[nd.slot].v[0], 0.f, 1.f);
+                bool fg = m > 0.f, bg = m < 1.f;
+                // Pushed second-first, so the first is tried first.
+                uint32_t first = m >= 0.5f ? nd.a : nd.b, second = m >= 0.5f ? nd.b : nd.a;
+                bool has_first = m >= 0.5f ? fg : bg, has_second = m >= 0.5f ? bg : fg;
+                if (has_second && sp < 16) stack[sp++] = second;
+                if (has_first && sp < 16) stack[sp++] = first;
+                break;
+            }
+            case MXN_LAYER:
+                if (sp < 16) stack[sp++] = nd.a;
+                break;
+            case MXN_ADD:
+                if (sp < 16) stack[sp++] = nd.b;
+                if (sp < 16) stack[sp++] = nd.a;
+                break;
+            default: break;
+        }
+    }
+    return false;
+}
+
+// `prepare`: one leaf at this vertex, its layering filter out; `iface_ior`
+// and `iface_alpha` the interface a subsurface leaf is entered through.
+MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter, float iface_ior, float iface_alpha) {
     MxLeaf L = {};
     const MxVal* s = w.s;
     C3 n = w.normal;
@@ -479,6 +781,13 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
     L.frame = mx_frame(n, t);
     if (nd.rotation != 0xffffffffu) L.frame = mx_rotated(L.frame, s[nd.rotation].v[0]);
     L.v = to_loc(L.frame, w.v_world);
+    // `LeafInputs::film`: a thin film when it has any thickness.
+    float film_d = 0.f, film_ior = 1.5f;
+    if (nd.film_thickness != 0xffffffffu) {
+        film_d = mx_fmax(s[nd.film_thickness].v[0], 0.f);
+        film_ior = mx_fmax(s[nd.film_ior].v[0], 1.f);
+        if (!(film_d > 0.f)) film_d = 0.f;
+    }
     float nv = clampf(L.v.z, 1e-6f, 1.f);
     C3 albedo = c3s(0.f);
     filter = c3s(0.f);
@@ -488,6 +797,55 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
             L.model = nd.sub;
             L.color = sanitize(slot3(s, nd.p[0]));
             L.roughness = clampf(s[nd.p[1]].v[0], 0.f, 1.f);
+            albedo = L.color;
+            break;
+        }
+        case MXB_SUBSURFACE: {
+            // `prepare_subsurface`: color, radius, anisotropy.
+            C3 color = cmin(sanitize(slot3(s, nd.p[0])), c3s(1.f));
+            MxVal rv = s[nd.p[1]];
+            C3 radius = sanitize(rv.arity >= 3 ? c3(rv.v[0], rv.v[1], rv.v[2]) : c3s(rv.v[0]));
+            if (maxe(radius) > 0.f) {
+                L.lobe = MXL_SUBSURFACE;
+                L.color = color;
+                L.radius = radius;
+                float a = s[nd.p[2]].v[0];
+                L.anisotropy = isfinite(a) ? clampf(a, -0.99f, 0.99f) : 0.f;
+                L.sss_ior = iface_ior;
+                L.sss_alpha = iface_alpha;
+            } else {
+                // A zero mean free path: a diffuse in the subsurface colour.
+                L.lobe = MXL_DIFFUSE;
+                L.model = 0;
+                L.color = color;
+                L.roughness = 0.f;
+            }
+            albedo = color;
+            break;
+        }
+        case MXB_HAIR: {
+            // `prepare_hair`: tint_r, tint_tt, tint_trt, ior, roughness_r |
+            // roughness_tt, roughness_trt, cuticle_angle, absorption.
+            C3 tint[3] = {sanitize(slot3(s, nd.p[0])), sanitize(slot3(s, nd.p[1])), sanitize(slot3(s, nd.p[2]))};
+            float rough[3][2];
+            uint32_t rs[3] = {nd.p[4], nd.q[0], nd.q[1]};
+            for (int k = 0; k < 3; ++k) {
+                MxVal r = s[rs[k]];
+                rough[k][0] = r.v[0];
+                rough[k][1] = r.arity >= 2 ? r.v[1] : r.v[0];
+            }
+            // `normalize_or_zero` of the leaf-local view.
+            float vr = 1.f / len3(L.v);
+            C3 vo = (isfinite(vr) && vr > 0.f) ? L.v * vr : c3s(0.f);
+            L.lobe = MXL_HAIR;
+            L.hair = hair_new(tint, s[nd.p[3]].v[0], rough, s[nd.q[2]].v[0], sanitize(slot3(s, nd.q[3])), vo, w.luma);
+            albedo = L.hair.ap[0] + L.hair.ap[1] + L.hair.ap[2] + L.hair.ap[3];
+            break;
+        }
+        case MXB_TRANSLUCENT: {
+            // `prepare_translucent`: opaque, selected by its colour.
+            L.lobe = MXL_TRANSLUCENT;
+            L.color = sanitize(slot3(s, nd.p[0]));
             albedo = L.color;
             break;
         }
@@ -524,7 +882,7 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
             L.refl_tint = nd.sub == MXM_T ? c3s(0.f) : tint;
             L.refr_tint = nd.sub == MXM_R ? c3s(0.f) : tint;
             L.eta = diel_eta(ior, !w.front);
-            L.fresnel = {MXF_DIEL, c3s(0.f), c3s(0.f), c3s(0.f), L.eta, 0.f, 0.f};
+            L.fresnel = {MXF_DIEL, c3s(0.f), c3s(0.f), c3s(0.f), L.eta, 0.f, 0.f, film_d, film_ior};
             interface_energy(w, nv, r, L.eta, L.refl_tint, L.refr_tint, L.e_ms, L.renorm, filter, albedo);
             L.thin_walled = w.thin_walled;
             break;
@@ -534,7 +892,8 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
             float rx, ry, r;
             alphas_of(s[nd.p[2]], rx, ry);
             L.g = ggx_from_alphas(rx, ry, r);
-            L.fresnel = {MXF_COND, sanitize(slot3(s, nd.p[0])), sanitize(slot3(s, nd.p[1])), c3s(0.f), 1.f, 0.f, 0.f};
+            L.fresnel = {MXF_COND, sanitize(slot3(s, nd.p[0])), sanitize(slot3(s, nd.p[1])), c3s(0.f), 1.f, 0.f, 0.f,
+                         film_d, film_ior};
             L.e_ms = tab_emiss(w.tables, MXT_GGX, r, 0.f, nv);
             C3 f = fresnel_eval(L.fresnel, nv);
             albedo = f * (1.f - L.e_ms) + f * f * L.e_ms;
@@ -555,7 +914,8 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
             L.eta = diel_eta((1.f + sq0) / (1.f - sq0), !w.front);
             float tir = L.eta >= 1.f ? 0.f : sqrtf(1.f - sq(L.eta));
             L.fresnel = {MXF_SCHLICK, cmin(f0, c3s(1.f)), sanitize(slot3(s, nd.p[1])),
-                         cmin(sanitize(slot3(s, nd.p[2])), c3s(1.f)), 0.f, mx_fmax(s[nd.p[3]].v[0], 0.f), tir};
+                         cmin(sanitize(slot3(s, nd.p[2])), c3s(1.f)), 0.f, mx_fmax(s[nd.p[3]].v[0], 0.f), tir,
+                         film_d, film_ior};
             L.model = nd.sub;
             L.refl_tint = nd.sub == MXM_T ? c3s(0.f) : c3s(1.f);
             L.refr_tint = nd.sub != MXM_R ? c3s(1.f) : c3s(0.f);
@@ -574,6 +934,7 @@ MX_FN MxLeaf prepare(const MxNode& nd, const MxWalk& w, C3& filter) {
 struct MxFrameStack {
     uint32_t node, stage;
     C3 weight, o1;
+    float ior, alpha;  // the interface this subtree is entered through
 };
 
 MX_FN void mx_resolve(const MxClosures& cl, const MxWalk& w, MxResolved& out) {
@@ -583,7 +944,8 @@ MX_FN void mx_resolve(const MxClosures& cl, const MxWalk& w, MxResolved& out) {
     if (cl.root == 0xffffffffu) return;
     MxFrameStack st[32];
     int sp = 0;
-    st[0] = {cl.root, 0, c3s(1.f), c3s(0.f)};
+    // `DEFAULT_INTERFACE`: Typhoon's closure defaults.
+    st[0] = {cl.root, 0, c3s(1.f), c3s(0.f), 1.5f, 0.25f};
     C3 ret = c3s(0.f);  // the opacity the last finished node returned
     while (sp >= 0) {
         MxFrameStack& f = st[sp];
@@ -595,42 +957,46 @@ MX_FN void mx_resolve(const MxClosures& cl, const MxWalk& w, MxResolved& out) {
                 float own = mx_fmax(w.s[nd.weight].v[0], 0.f);
                 if (!(own > 0.f)) { ret = c3s(0.f); break; }
                 C3 filter;
-                MxLeaf L = prepare(nd, w, filter);
+                MxLeaf L = prepare(nd, w, filter, f.ior, f.alpha);
                 C3 wt = f.weight * own;
                 if (maxe(wt) > 0.f && out.len < MX_MAX_LEAVES) {
                     L.weight = wt;
                     L.select *= luma3(w.luma, wt);
                     if (L.lobe == MXL_SPECULAR && L.model != MXM_R) out.transmits = true;
+                    if (L.lobe == MXL_TRANSLUCENT) out.transmits = true;
                     out.leaves[out.len++] = L;
                 }
                 ret = (c3s(1.f) - filter) * own;
                 break;
             }
             case MXN_LAYER:
-                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight, c3s(0.f)}; push = true; }
+                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight, c3s(0.f), f.ior, f.alpha}; push = true; }
                 else if (f.stage == 1) {
                     f.o1 = ret;
                     f.stage = 2;
                     C3 through = c3s(1.f) - cclamp(ret, 0.f, 1.f);
-                    child = {nd.b, 0, f.weight * through, c3s(0.f)};
+                    // A dielectric over the base is what a walk below it enters through.
+                    float ui = f.ior, ua = f.alpha;
+                    mx_interface_of(cl.nodes, nd.a, w.s, ui, ua);
+                    child = {nd.b, 0, f.weight * through, c3s(0.f), ui, ua};
                     push = true;
                 } else ret = f.o1 + ret;
                 break;
             case MXN_MIX: {
                 float m = clampf(w.s[nd.slot].v[0], 0.f, 1.f);
-                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight * m, c3s(0.f)}; push = true; }
-                else if (f.stage == 1) { f.o1 = ret; f.stage = 2; child = {nd.b, 0, f.weight * (1.f - m), c3s(0.f)}; push = true; }
+                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight * m, c3s(0.f), f.ior, f.alpha}; push = true; }
+                else if (f.stage == 1) { f.o1 = ret; f.stage = 2; child = {nd.b, 0, f.weight * (1.f - m), c3s(0.f), f.ior, f.alpha}; push = true; }
                 else ret = f.o1 * m + ret * (1.f - m);
                 break;
             }
             case MXN_ADD:
-                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight, c3s(0.f)}; push = true; }
-                else if (f.stage == 1) { f.o1 = ret; f.stage = 2; child = {nd.b, 0, f.weight, c3s(0.f)}; push = true; }
+                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight, c3s(0.f), f.ior, f.alpha}; push = true; }
+                else if (f.stage == 1) { f.o1 = ret; f.stage = 2; child = {nd.b, 0, f.weight, c3s(0.f), f.ior, f.alpha}; push = true; }
                 else ret = f.o1 + ret;
                 break;
             case MXN_MULTIPLY: {
                 C3 k = cmin(sanitize(slot3(w.s, nd.slot)), c3s(1.f));
-                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight * k, c3s(0.f)}; push = true; }
+                if (f.stage == 0) { f.stage = 1; child = {nd.a, 0, f.weight * k, c3s(0.f), f.ior, f.alpha}; push = true; }
                 else ret = k * ret;
                 break;
             }
@@ -657,6 +1023,12 @@ MX_FN C3 eval_leaf(const MxLeaf& L, C3 v, C3 l, float& pdf) {
             pdf = l.z * MX_1_PI;
             return L.model == 2 ? burley(L.color, L.roughness, vv, l) : oren_nayar(L.color, L.roughness, L.model == 1, vv, l);
         }
+        case MXL_SUBSURFACE: return c3s(0.f);
+        case MXL_HAIR: return hair_eval(L.hair, l, pdf);
+        case MXL_TRANSLUCENT:
+            if (l.z >= 0.f) return c3s(0.f);
+            pdf = -l.z * MX_1_PI;
+            return L.color * MX_1_PI;
         case MXL_SHEEN: {
             if (L.color.x == 0.f && L.color.y == 0.f && L.color.z == 0.f) return c3s(0.f);
             if (l.z <= 0.f) return c3s(0.f);
@@ -739,9 +1111,9 @@ MX_FN C3 mx_eval(const MxResolved& r, C3 wi, float& pdf) {
 // One sampled direction from the tree: `sample_lobe` on the picked leaf,
 // then (for a continuous one) the full mixture's value and density toward
 // it; a thin wall's straight-through delta carries its own value.
-struct MxSample { C3 dir; C3 value; float pdf; bool delta, ok; float spread; };
+struct MxSample { C3 dir; C3 value; float pdf; bool delta, ok; float spread; int sss; };
 MX_FN MxSample mx_sample(const MxResolved& r, const float s[4]) {
-    MxSample o = {c3s(0.f), c3s(0.f), 0.f, false, false, 1.f};
+    MxSample o = {c3s(0.f), c3s(0.f), 0.f, false, false, 1.f, -1};
     if (r.len == 0) return o;
     float u = s[0] * mx_fmax(r.select_total, 0.f);
     uint32_t pick = r.len - 1;
@@ -762,6 +1134,34 @@ MX_FN MxSample mx_sample(const MxResolved& r, const float s[4]) {
             float z = sqrtf(1.f - uv1), phi = 2.f * MX_PI * uv0;
             d = c3(cosf(phi) * sqrtf(uv1), sinf(phi) * sqrtf(uv1), z);
             break;
+        }
+        case MXL_TRANSLUCENT: {
+            float z = sqrtf(1.f - uv1), phi = 2.f * MX_PI * uv0;
+            d = c3(cosf(phi) * sqrtf(uv1), sinf(phi) * sqrtf(uv1), -z);
+            break;
+        }
+        case MXL_HAIR:
+            if (!hair_sample(L.hair, uv0, uv1, uc, d)) return o;
+            o.spread = mx_fmin(sqrtf(L.hair.v[0]), 1.f);
+            break;
+        case MXL_SUBSURFACE: {
+            // `subsurface_entry`: refraction through the interface, about a
+            // VNDF micro-normal when rough. Only a direction; the weight is
+            // the leaf's over its selection probability.
+            if (v.z <= 0.f) return o;
+            float eta = 1.f / mx_fmax(L.sss_ior, 1.f);
+            C3 h = L.sss_alpha < 1e-3f ? c3(0.f, 0.f, 1.f) : vndf_sample(norm3(v), L.sss_alpha, L.sss_alpha, uv0, uv1);
+            float ci = dot3(v, h), s2 = eta * eta * (1.f - ci * ci);
+            C3 l = s2 >= 1.f ? -v : (v * -eta + h * (eta * ci - sqrtf(1.f - s2)));
+            if (!(l.z < 0.f)) return o;
+            float p = mx_fmax(leaf_p(r, pick), 1e-4f);
+            o.dir = norm3(to_wld(L.frame, norm3(l)));
+            o.value = L.weight * (1.f / p);
+            o.pdf = 1.f;
+            o.delta = true;
+            o.ok = true;
+            o.sss = (int)pick;
+            return o;
         }
         case MXL_SHEEN:
             if (L.color.x == 0.f && L.color.y == 0.f && L.color.z == 0.f) return o;
@@ -834,3 +1234,12 @@ MX_FN C3 mx_emission(const MxClosures& cl, const MxVal* s, float cos_o) {
     }
     return sum;
 }
+
+// `volume_medium`: an absorbing interior's extinction, zero when none (or
+// when it scatters, which the host refuses).
+MX_FN C3 mx_volume_sigma_t(uint32_t absorption, const MxVal* s) {
+    if (absorption == 0xffffffffu) return c3s(0.f);
+    C3 a = sanitize(slot3(s, absorption));
+    return maxe(a) > 1e-6f ? a : c3s(0.f);
+}
+

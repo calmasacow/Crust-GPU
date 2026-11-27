@@ -79,7 +79,7 @@ struct GpuDistant {
 struct GpuMtlx {
     uint32_t first_const, n_consts, first_op, n_ops;
     uint32_t root, first_node, first_emission, n_emission;
-    uint32_t thin_walled, can_emit, _pad[2];
+    uint32_t thin_walled, can_emit, absorption, _pad;  // absorption: volume slot, ~0 none
 };
 
 // A borrowed host slice: a struct of its own, as Rust's `Slice<T>` is, so
@@ -130,7 +130,7 @@ static_assert(sizeof(GpuTexInput) == 80, "GpuTexInput layout");
 static_assert(sizeof(MxVal) == 20, "MxVal layout");
 static_assert(sizeof(MxOp) == 32, "MxOp layout");
 static_assert(sizeof(MxImm) == 64, "MxImm layout");
-static_assert(sizeof(MxNode) == 68, "MxNode layout");
+static_assert(sizeof(MxNode) == 84, "MxNode layout");
 static_assert(sizeof(MxEmission) == 20, "MxEmission layout");
 static_assert(sizeof(GpuMtlx) == 48, "GpuMtlx layout");
 static_assert(sizeof(CrustOptixScene) == 480, "CrustOptixScene layout: see optix.rs");

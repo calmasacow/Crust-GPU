@@ -5,6 +5,7 @@
 #include "shared.h"
 #include "params.h"
 #include "qmc.h"
+#include "sss.h"
 
 extern "C" { __constant__ Params params; }
 
@@ -36,6 +37,7 @@ __device__ __forceinline__ float pow5(float x) { float x2 = x * x; return x2 * x
 #define K_BSDF 2
 #define K_RR 5
 #define K_THIN 10
+#define K_SSS 8
 
 // The slots one MaterialX program may fill (`crust_gpu::MX_MAX_SLOTS`).
 #define MX_MAX_SLOTS 128
@@ -675,6 +677,36 @@ __device__ V3 shadow(V3 o, V3 d, float tmax) {
     return v3s(0.f);
 }
 
+// The walk's per-object trace (subsurface.rs `trace_owner`): every
+// surface along the segment stepped past until one of the owner's, whose
+// record the walk reads — `t` from `pos`, its facing, the interpolated
+// outward normal.
+__device__ V3 tri_shading_normal(const GpuTriangle& t, float b1, float b2);
+__device__ float tri_area(const GpuTriangle& t, V3& ng);
+__device__ bool sss_trace_owner(uint32_t owner, C3 pos0, C3 dir0, float t_min, float t_max, SssHit& out) {
+    if (!isfinite(t_max)) return false;
+    V3 pos = v3(pos0.x, pos0.y, pos0.z), dir = v3(dir0.x, dir0.y, dir0.z);
+    for (int guard = 0; guard < 1024 && t_min < t_max; ++guard) {
+        float shift = t_min - T_MIN;
+        Hit h = trace(pos + dir * shift, dir, 0xffu);
+        if (!h.hit) return false;
+        float t = h.t + shift;
+        if (t >= t_max) return false;
+        const GpuTriangle& tri = params.tris[h.tri];
+        if (tri.material == owner) {
+            V3 ns = tri_shading_normal(tri, h.b1, h.b2), ng;
+            tri_area(tri, ng);
+            bool front = dot(dir, ng) < 0.f;
+            V3 face = front ? ns : ns * -1.f;  // facing the ray, as the CPU's record
+            V3 p = pos + dir * t;
+            out = {t, front, c3(-face.x, -face.y, -face.z), c3(p.x, p.y, p.z)};
+            return true;
+        }
+        t_min = t + fmaxf(1e-4f, fabsf(t) * 1e-6f);
+    }
+    return false;
+}
+
 __device__ float tri_area(const GpuTriangle& t, V3& ng) {
     V3 c = cross(ld(t.p[1]) - ld(t.p[0]), ld(t.p[2]) - ld(t.p[0]));
     float len = sqrtf(dot(c, c));
@@ -962,9 +994,71 @@ extern "C" __global__ void __raygen__path() {
             qmc_draw_f32(qmc_domain(vtx, K_BSDF), bs);
             MxSample smp = mx_sample(r, bs);
             if (!smp.ok) break;
+            if (smp.sss >= 0) {
+                // A walk through the object (path.rs `walk_subsurface`): the
+                // exit is the next vertex, a white Lambertian seen from outside.
+                const MxLeaf& Ls = r.leaves[smp.sss];
+                SssExit ex;
+                if (!sss_walk(tri.material, c3(p.x, p.y, p.z), c3(mx_n.x, mx_n.y, mx_n.z), mx_front, smp.dir, Ls.color,
+                              Ls.radius, Ls.anisotropy, qmc_domain(vtx, K_SSS), ex))
+                    break;
+                beta = beta * v3(smp.value.x, smp.value.y, smp.value.z) * v3(ex.weight.x, ex.weight.y, ex.weight.z);
+                if (!(maxc(beta) > 0.f)) break;
+                // The exit vertex: NEE and a cosine bounce off a white Lambertian.
+                ++depth;
+                if (depth >= params.max_depth) break;
+                V3 xp = v3(ex.p.x, ex.p.y, ex.p.z), xn = v3(ex.normal.x, ex.normal.y, ex.normal.z);
+                const QmcState xv = qmc_domain(path, (int)depth);
+                Frame xf = frame_of(xn);
+                if (params.p_emitters + params.p_infinite > 0.f) {
+                    float nee[4];
+                    qmc_draw_f32(qmc_domain(xv, K_NEE), nee);
+                    LightSample ls = sample_light(xp, nee);
+                    float c = dot(ls.wi, xn);
+                    if (ls.pdf > 0.f && c > 0.f) {
+                        V3 vis = shadow(xp, ls.wi, ls.infinite ? 1e30f : ls.dist * (1.f - 1e-4f) - T_MIN);
+                        if (vis.x > 0.f || vis.y > 0.f || vis.z > 0.f) {
+                            bool twin = !ls.infinite || depth + 1 < params.max_depth;
+                            float bp = fmaxf(c * (1.f / PI), 1e-4f);
+                            float wgt = twin ? power_heuristic(ls.pdf, bp) : 1.f;
+                            Li = Li + beta * vis * ls.Le * (c * (1.f / PI) * wgt / ls.pdf);
+                        }
+                    }
+                }
+                float xb[4];
+                qmc_draw_f32(qmc_domain(xv, K_BSDF), xb);
+                float rr = sqrtf(xb[1]), ph = TAU * xb[0];
+                // utils `cosine_hemisphere([u0, u1])`.
+                V3 xl = v3(cosf(ph) * sqrtf(xb[1]), sinf(ph) * sqrtf(xb[1]), sqrtf(1.f - xb[1]));
+                (void)rr;
+                if (!(xl.z > 0.f)) break;
+                d = normalize(to_world(xf, xl));
+                prev_pdf = xl.z * (1.f / PI);
+                o = xp + xn * (1e-4f * fmaxf(1.f, sqrtf(dot(xp, xp)) * 1e-3f));
+                mask = MASK_INDIRECT;
+                passes = 0;
+                walls = 0;
+                cone_w = width_hit;
+                cone_s = 1.f;
+                ++depth;
+                continue;
+            }
             d = normalize(v3(smp.dir.x, smp.dir.y, smp.dir.z));
             refracted = dot(d, ng) < 0.f;
             if (!(smp.pdf > 0.f)) break;
+            // `ResolvedClosure::ray`: refracting into a thick surface from its
+            // front carries the interior; leaving through its back drops it.
+            if (refracted && r.transmits && !w.thin_walled) {
+                if (mx_front && owner < 0) {
+                    C3 st = mx_volume_sigma_t(gm.absorption, mxs);
+                    if (maxe(st) > 0.f) {
+                        owner = (int)tri.material;
+                        sigma_t = v3(st.x, st.y, st.z);
+                    }
+                } else if (!mx_front && owner == (int)tri.material) {
+                    owner = -1;
+                }
+            }
             beta = beta * v3(smp.value.x, smp.value.y, smp.value.z) * (1.f / smp.pdf);
             // A delta (a thin wall's straight transmission) has no density
             // to weigh a light it finds against.

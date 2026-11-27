@@ -55,6 +55,13 @@
       layer/mix/add/multiply, EDFs; BSDL's tables uploaded as-is; 19,152
       value/density pairs agree). End to end: `optix::materialx_basic`,
       `materialx_surfaces` (less its volume sphere), `materialx_emissive`.
-  - [ ] 4.5b Subsurface, translucent and Chiang hair leaves; thin films;
-        interior volumes (VDF).
+  - [x] 4.5b Translucent and Chiang hair leaves, Airy thin films, absorbing
+        interior volumes, and subsurface as crust-core's random walk
+        (`device/sss.h`: Chiang remap, channel MIS, Dwivedi guiding,
+        similarity relation, the walk traced against its own geometry, a white
+        Lambertian exit). Closure test: 35,568 pairs over every sample material,
+        none refused. End to end: `optix::materialx_subsurface`,
+        `optix::materialx_volume_absorption`. Hair renders only on curves,
+        which the device does not draw; its lobe is pinned by the closure test.
+        A scattering interior still shades grey.
 - [ ] 4.6 A second backend on the same `FlatScene` (HIP/HIPRT or Vulkan ray query).
