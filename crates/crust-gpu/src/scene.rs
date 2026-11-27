@@ -69,7 +69,9 @@ pub struct GpuMaterial {
     /// [`FlatTextures::inputs`], applied over the constants at each hit.
     pub first_input: u32,
     pub n_inputs: u32,
-    pub _pad: [u32; 3],
+    /// Index into [`FlatScene::mtlx`]'s materials; `u32::MAX` for none.
+    pub mtlx: u32,
+    pub _pad: [u32; 2],
 }
 
 /// A thin-walled transmissive sheet: straight through, no interior.
@@ -130,6 +132,41 @@ pub struct GpuTexInput {
     pub tiled: u32,
     pub _pad: [u32; 2],
 }
+
+/// One MaterialX material on the device: its program's ranges in
+/// [`FlatMtlx`]'s pools, and its closure tree's.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct GpuMtlx {
+    pub first_const: u32,
+    pub n_consts: u32,
+    pub first_op: u32,
+    pub n_ops: u32,
+    pub root: u32,
+    pub first_node: u32,
+    pub first_emission: u32,
+    pub n_emission: u32,
+    pub thin_walled: u32,
+    pub can_emit: u32,
+    pub _pad: [u32; 2],
+}
+
+/// Every MaterialX material the device shades, pooled. Node, op and slot
+/// indices inside a material stay its own; the kernel offsets them.
+#[derive(Debug, Default)]
+pub struct FlatMtlx {
+    pub materials: Vec<GpuMtlx>,
+    pub consts: Vec<crate::mtlx::MxVal>,
+    pub ops: Vec<crate::mtlx::MxOp>,
+    pub imms: Vec<crate::mtlx::MxImm>,
+    pub nodes: Vec<crate::mtlx::MxNode>,
+    pub emission: Vec<crate::mtlx::MxEmission>,
+    /// The most slots any one material's program fills.
+    pub max_slots: usize,
+}
+
+/// The slots a device program may fill (`device/kernel.cu` `MX_MAX_SLOTS`).
+pub const MX_MAX_SLOTS: usize = 128;
 
 /// [`GpuTexInput::target`] for a `UsdPreviewSurface` normal map (after the
 /// eight `preview_surface::Target`s).
@@ -195,8 +232,9 @@ pub struct GpuDistant {
 /// scene (or warns) instead of rendering something plausible and wrong.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unsupported {
-    /// Geometries whose material is neither a plain OpenPBR nor a plain
-    /// emitter (MaterialX, preview surface, …): shaded as the default grey.
+    /// Geometries whose material the device cannot shade — a MaterialX one
+    /// with a subsurface, translucent or hair leaf, a thin film, a volume or
+    /// more slots than the device holds: shaded as the default grey.
     pub materials: usize,
     /// Curves: dropped. (Spheres, disks and tubes arrive tessellated.)
     pub non_triangles: usize,
@@ -257,6 +295,7 @@ pub struct FlatLights {
 pub struct FlatScene {
     pub triangles: Vec<GpuTriangle>,
     pub textures: FlatTextures,
+    pub mtlx: FlatMtlx,
     /// Indexed by `geom_id`.
     pub materials: Vec<GpuMaterial>,
     pub lights: FlatLights,
@@ -355,6 +394,12 @@ impl FlatScene {
                         flags: MAT_EMITTER_ONLY,
                         ..Default::default()
                     },
+                    // A MaterialX material is its program and tree (`mtlx`,
+                    // set below); the constants here are never read.
+                    None if mat.as_mtlx().is_some() => GpuMaterial {
+                        specular_ior: 1.5,
+                        ..Default::default()
+                    },
                     None => {
                         out.unsupported.materials += 1;
                         GpuMaterial {
@@ -367,6 +412,7 @@ impl FlatScene {
                         }
                     }
                 });
+            out.materials[id as usize].mtlx = u32::MAX;
             if let Some(m) = mat.as_openpbr().or(preview.map(|p| p.base()))
                 && m.geometry_thin_walled
                 && m.transmission_weight > 0.0
@@ -375,6 +421,9 @@ impl FlatScene {
             }
             if let Some(p) = preview {
                 out.add_preview_inputs(id as usize, p, &mut seen);
+            }
+            if let Some(m) = mat.as_mtlx() {
+                out.add_mtlx(id as usize, m, &mut seen);
             }
             if world.is_transparent_emitter(id) {
                 out.materials[id as usize].flags |= MAT_TRANSPARENT;
@@ -450,6 +499,80 @@ impl FlatScene {
         out.unsupported.motion = world.has_motion();
         out.build_lights(lights);
         out
+    }
+
+    /// A MaterialX material's program and closure tree onto material `id`,
+    /// or the grey fallback (counted) when the device cannot take it.
+    fn add_mtlx(
+        &mut self,
+        id: usize,
+        m: &crust_core::MtlxMaterial,
+        seen: &mut std::collections::HashMap<usize, u32>,
+    ) {
+        let grey = |out: &mut FlatScene| {
+            out.unsupported.materials += 1;
+            out.materials[id] = GpuMaterial {
+                base_color: [0.18; 3],
+                base_weight: 1.0,
+                specular_ior: 1.5,
+                specular_roughness: 0.3,
+                specular_weight: 1.0,
+                mtlx: u32::MAX,
+                ..Default::default()
+            };
+        };
+        let Ok(closures) = crate::mtlx::EncodedClosures::new(m.closures()) else {
+            return grey(self);
+        };
+        let textures = &mut self.textures;
+        let unsupported = &mut self.unsupported;
+        let program = crate::mtlx::Encoded::new(m.program(), |t| {
+            let key = std::sync::Arc::as_ptr(&t.0) as *const () as usize;
+            if let Some(&i) = seen.get(&key) {
+                return (i != u32::MAX).then_some(i);
+            }
+            let i = match t.0.levels() {
+                Some(levels) => textures.add(&levels),
+                None => {
+                    unsupported.textures += 1;
+                    u32::MAX
+                }
+            };
+            seen.insert(key, i);
+            (i != u32::MAX).then_some(i)
+        });
+        if program.slots() > MX_MAX_SLOTS {
+            return grey(self);
+        }
+        if m.has_presence() {
+            self.unsupported.cutouts = true;
+        }
+        let x = &mut self.mtlx;
+        x.max_slots = x.max_slots.max(program.slots());
+        x.materials.push(GpuMtlx {
+            first_const: x.consts.len() as u32,
+            n_consts: program.consts.len() as u32,
+            first_op: x.ops.len() as u32,
+            n_ops: program.ops.len() as u32,
+            root: closures.root,
+            first_node: x.nodes.len() as u32,
+            first_emission: x.emission.len() as u32,
+            n_emission: closures.emission.len() as u32,
+            thin_walled: closures.thin_walled,
+            can_emit: u32::from(crust_core::Material::may_emit(m)),
+            _pad: [0; 2],
+        });
+        // An op's immediate index is the material's own; pool them.
+        let first_imm = x.imms.len() as u32;
+        x.consts.extend(program.consts);
+        x.ops.extend(program.ops.into_iter().map(|mut o| {
+            o.imm += first_imm;
+            o
+        }));
+        x.imms.extend(program.imms);
+        x.nodes.extend(closures.nodes);
+        x.emission.extend(closures.emission);
+        self.materials[id].mtlx = x.materials.len() as u32 - 1;
     }
 
     /// A `UsdPreviewSurface`'s textured inputs onto material `id`.

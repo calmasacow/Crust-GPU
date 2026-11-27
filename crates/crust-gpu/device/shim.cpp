@@ -12,6 +12,7 @@
 #include "params.h"
 #include "qmc.h"
 #include "mtlx.h"
+#include "closure.h"
 
 namespace {
 struct Fail {
@@ -208,6 +209,13 @@ void render(const CrustOptixScene& s, float* out) {
     p.tiles = opt(s.tiles.ptr, s.tiles.len);
     p.textures = opt(s.textures.ptr, s.textures.len);
     p.inputs = opt(s.inputs.ptr, s.inputs.len);
+    p.mtlx = opt(s.mtlx.ptr, s.mtlx.len);
+    p.mx_consts = opt(s.mx_consts.ptr, s.mx_consts.len);
+    p.mx_ops = opt(s.mx_ops.ptr, s.mx_ops.len);
+    p.mx_imms = opt(s.mx_imms.ptr, s.mx_imms.len);
+    p.mx_nodes = opt(s.mx_nodes.ptr, s.mx_nodes.len);
+    p.mx_emission = opt(s.mx_emission.ptr, s.mx_emission.len);
+    p.bsdl = opt(s.bsdl.ptr, s.bsdl.len);
     p.n_emitters = s.emitters.len;
     p.n_distant = s.distant.len;
     p.p_emitters = s.p_emitters;
@@ -273,4 +281,32 @@ void mx_texture(uint32_t index, float u, float v, float width, float out[4]) {
 extern "C" void crust_mtlx_probe(const MxVal* consts, uint32_t n_consts, const MxOp* ops, uint32_t n_ops,
                                  const MxImm* imm, const MxCtx* ctx, MxVal* slots) {
     mx_eval(consts, n_consts, ops, n_ops, imm, *ctx, slots);
+}
+
+// The device's closure evaluator, run on the host (`tests/mtlx.rs`): the
+// tree resolved over `slots` at one shading point, then its value and
+// mixture density toward each of `n_dirs` world directions.
+extern "C" void crust_closure_probe(const MxNode* nodes, uint32_t root, const MxEmission* emission,
+                                    uint32_t n_emission, uint32_t thin_walled, const MxVal* slots,
+                                    const float* tables, const float* ltc, const float* geom, const float* dirs,
+                                    uint32_t n_dirs, float* out) {
+    MxClosures cl = {nodes, root, emission, n_emission, thin_walled};
+    // geom: normal[3], tangent[3], v_world[3], luma[3], front
+    MxWalk w;
+    w.s = slots;
+    w.tables = tables;
+    w.ltc = ltc;
+    w.normal = c3(geom[0], geom[1], geom[2]);
+    w.tangent = c3(geom[3], geom[4], geom[5]);
+    w.v_world = c3(geom[6], geom[7], geom[8]);
+    w.luma = c3(geom[9], geom[10], geom[11]);
+    w.front = geom[12] > 0.5f;
+    w.thin_walled = thin_walled != 0xffffffffu && slots[thin_walled].v[0] > 0.5f;
+    MxResolved r;
+    mx_resolve(cl, w, r);
+    for (uint32_t i = 0; i < n_dirs; ++i) {
+        float pdf;
+        C3 v = mx_eval(r, c3(dirs[3 * i], dirs[3 * i + 1], dirs[3 * i + 2]), pdf);
+        out[4 * i] = v.x; out[4 * i + 1] = v.y; out[4 * i + 2] = v.z; out[4 * i + 3] = pdf;
+    }
 }

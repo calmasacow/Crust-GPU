@@ -71,6 +71,18 @@ test loaded scenes without an asset loader, both sides read every texture's fall
 and only adding the normal map moved anything; the tests load through
 `FileAssets` now.
 
+**MaterialX: the CPU's interpreter and closure evaluator, on the device.** A
+material's `Program` (crust-mtlx) is laid out as fixed-size op records and run per
+hit by `device/mtlx.h`, a transcription of `apply.rs` op for op; the closure tree it
+feeds is walked (with an explicit stack, not recursion) into at most eight prepared
+leaves and evaluated and sampled by `device/closure.h`, a transcription of
+`closure/mod.rs` and its BSDL lobes, BSDL's energy tables uploaded unchanged. Both
+headers compile for the host as well, where `tests/mtlx.rs` pins them to the CPU
+code at the level of slots and of `(value, pdf)` toward a sphere of directions,
+before any image is compared. Generating CUDA per material through NVRTC was the
+alternative; an interpreter is one kernel for every material, and the programs are
+short (the largest sample's is 18 slots).
+
 **The integrator mirrors `trace_path` for its subset.** `max_depth` scattering
 vertices; the segment after the last collects surface emission but never the
 background; Russian roulette from vertex 3 with a 0.05 floor; one light sample per
@@ -98,6 +110,9 @@ orders of magnitude above. Measured on an RTX 5080 (128×96, `--indirect-clamp 0
 | domelight (HDRI + sun, 512 spp) | 4.80e-3 | 3.97e-2 | (0.8504, 0.7919, 0.7470) / (0.8519, 0.7933, 0.7481) |
 | openpbr_coat (coat, fuzz, metal; 512 spp) | 2.50e-4 | 3.89e-4 | (1.0997, 0.6258, 0.6263) / (1.0998, 0.6258, 0.6263) |
 | usdpreview_textured (UDIM, EXR, masks, normal map; 512 spp) | 1.07e-5 | 2.19e-4 | (0.36755, 0.25849, 0.26327) / (0.36756, 0.25849, 0.26327) |
+| materialx_basic (layered dielectric, conductor, mix, images; 512 spp) | 1.03e-5 | 2.46e-4 | (0.35089, 0.25987, 0.34010) / (0.35086, 0.25985, 0.34008) |
+| materialx_surfaces less its volume (OpenPBR, standard, glTF; 512 spp) | 1.34e-2 | 1.84e-2 | (0.8763, 0.8692, 0.9384) / (0.8759, 0.8682, 0.9373) |
+| materialx_emissive (EDFs found by bounces; 512 spp) | 9.86e-3 | 9.95e-3 | (2.5950, 1.9017, 1.1135) / (2.5945, 1.9014, 1.1134) |
 | glass (thick, dispersive, thin pane; 1024 spp) | 5.87e-4 | 9.33e-4 | (0.6254, 0.4716, 0.3588) / (0.6243, 0.4712, 0.3590) |
 
 Speed, CLI end to end at 2048 spp with adaptive sampling off on the CPU (wall clock of
@@ -109,8 +124,12 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
 
 ## Known gaps
 
-- Materials: OpenPBR's base slab, coat, fuzz, transmission and emission, and
-  `UsdPreviewSurface` with its textures and normal map. MaterialX shades as grey; subsurface and thin-film are dropped, a
+- Materials: OpenPBR's base slab, coat, fuzz, transmission and emission;
+  `UsdPreviewSurface` with its textures and normal map; MaterialX with diffuse,
+  dielectric, conductor, Schlick and sheen leaves. A MaterialX material with a
+  subsurface, translucent or hair leaf, a thin film or a volume shades as grey,
+  as does one whose program needs more than 128 slots; its curves and primvars
+  read their defaults on the device; a MaterialX cutout renders opaque; subsurface and thin-film are dropped, a
   scattering transmission interior keeps only its absorption, and
   anisotropy is ignored (isotropic GGX at the authored roughness);
   `base_color` textures, Ptex and normal maps are not read.

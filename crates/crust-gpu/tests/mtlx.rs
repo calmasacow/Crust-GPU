@@ -142,3 +142,114 @@ fn the_device_evaluator_matches_the_interpreter() {
     eprintln!("{n} slot values agree, {exact} of them bit for bit");
     assert!(n > 1000);
 }
+
+/// The device's closure evaluator resolves every fixture's BSDF tree as
+/// crust-core does, and returns its value and mixture density toward any
+/// direction: the CPU's `ResolvedClosure::eval` over the same slots.
+#[test]
+fn the_device_closure_matches_resolved_closure() {
+    use crust_core::{HitRecord, Ray, ResolvedClosure};
+    let mut compared = 0usize;
+    let mut refused = Vec::new();
+    for f in [
+        "samples/materialx_basic.mtlx",
+        "samples/materialx_emissive.mtlx",
+        "samples/materialx_surfaces.mtlx",
+        "samples/materialx_cutout.mtlx",
+        "samples/materialx_thin_walled.mtlx",
+        "samples/materialx_subsurface.mtlx",
+        "samples/hair.mtlx",
+    ] {
+        let path = repo().join(f);
+        let doc = Doc::open(&path).unwrap();
+        for node in doc.by_category("surfacematerial") {
+            let mut c: Compiled =
+                compile(&path, Some(&node.name), &Host::new(&procedural)).unwrap();
+            c.optimize();
+            eprintln!(
+                "  {}: {} slots, {} closure nodes",
+                node.name,
+                c.program.consts.len() + c.program.ops.len(),
+                c.closures.nodes.len()
+            );
+            let enc = match crust_gpu::mtlx::EncodedClosures::new(&c.closures) {
+                Ok(e) => e,
+                Err(why) => {
+                    refused.push(format!("{} {why:?}", node.name));
+                    continue;
+                }
+            };
+            let mut slots = Vec::new();
+            for (k, ctx) in points().into_iter().enumerate() {
+                c.program.eval(&ctx, &mut slots);
+                let front = k % 4 != 0;
+                let n = if front { ctx.normal } else { -ctx.normal };
+                let v_world = -ctx.view;
+                // The ray arrives along `view`, which faces the normal.
+                if v_world.dot(n) <= 0.05 {
+                    continue;
+                }
+                let mut rec = HitRecord::new();
+                rec.normal = n;
+                rec.tangent = ctx.tangent;
+                rec.front_face = front;
+                let ray = Ray::new(Vec3A::ZERO, ctx.view);
+                let luma = crust_core::Vec3A::new(0.2126, 0.7152, 0.0722);
+                let cpu = ResolvedClosure::resolve(&c.closures, &slots, &ray, &rec, utils_luma());
+                // Directions over the whole sphere, both hemispheres.
+                let dirs: Vec<[f32; 3]> = (0..24)
+                    .map(|i| {
+                        let t = (i as f32 + 0.5) / 24.0;
+                        let z = 1.0 - 2.0 * t;
+                        let r = (1.0 - z * z).sqrt();
+                        let p = 2.4 * i as f32;
+                        let d = Vec3A::new(r * p.cos(), r * p.sin(), z);
+                        // Rotate so +z is the shading normal.
+                        let (t1, t2) = n.any_orthonormal_pair();
+                        (t1 * d.x + t2 * d.y + n * d.z).normalize().into()
+                    })
+                    .collect();
+                let gpu = crust_gpu::optix::closure_probe(
+                    &enc,
+                    &slots,
+                    n.into(),
+                    ctx.tangent.into(),
+                    v_world.into(),
+                    luma.into(),
+                    front,
+                    &dirs,
+                );
+                for (d, (gv, gp)) in dirs.iter().zip(&gpu) {
+                    let Some((cv, cp)) = cpu.eval(&ray, &rec, Vec3A::from(*d)) else {
+                        assert!(
+                            gv.iter().all(|x| *x == 0.0),
+                            "{}: gpu value where cpu has no tree",
+                            node.name
+                        );
+                        continue;
+                    };
+                    let gp = gp.max(1e-4);
+                    let near =
+                        |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1e-3);
+                    assert!(
+                        near(cv.x, gv[0]) && near(cv.y, gv[1]) && near(cv.z, gv[2]),
+                        "{} at point {k} toward {d:?}: cpu {cv} gpu {gv:?}",
+                        node.name
+                    );
+                    assert!(
+                        near(cp, gp),
+                        "{} pdf at point {k} toward {d:?}: cpu {cp} gpu {gp}",
+                        node.name
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{compared} closure values agree; refused: {refused:?}");
+    assert!(compared > 1000);
+}
+
+fn utils_luma() -> crust_core::Luma {
+    crust_core::Luma::REC709
+}

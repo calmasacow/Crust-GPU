@@ -1610,7 +1610,10 @@ fn optix_scene(
         let flat = crust_gpu::FlatScene::from_view(camera, world, lights);
         let u = &flat.unsupported;
         let approximated = [
-            (u.materials, "MaterialX material(s), shaded grey"),
+            (
+                u.materials,
+                "MaterialX material(s) with a subsurface, translucent or hair leaf, a thin film or a volume, shaded grey",
+            ),
             (
                 u.lobes,
                 "OpenPBR subsurface / thin-film lobe(s) or scattering glass interior(s), dropped",

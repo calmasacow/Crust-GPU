@@ -46,6 +46,13 @@ struct CScene {
     tiles: Slice<GpuTile>,
     textures: Slice<GpuTexture>,
     inputs: Slice<GpuTexInput>,
+    mtlx: Slice<crate::scene::GpuMtlx>,
+    mx_consts: Slice<crate::mtlx::MxVal>,
+    mx_ops: Slice<crate::mtlx::MxOp>,
+    mx_imms: Slice<crate::mtlx::MxImm>,
+    mx_nodes: Slice<crate::mtlx::MxNode>,
+    mx_emission: Slice<crate::mtlx::MxEmission>,
+    bsdl: Slice<f32>,
     p_emitters: f32,
     p_infinite: f32,
     env_w: u32,
@@ -183,6 +190,97 @@ pub fn mtlx_probe(program: &crust_core::mtlx::Program, ctx: MxCtx) -> Vec<crust_
         .collect()
 }
 
+#[allow(unsafe_code)] // the shim's host copy of the device closure evaluator
+unsafe extern "C" {
+    fn crust_closure_probe(
+        nodes: *const crate::mtlx::MxNode,
+        root: u32,
+        emission: *const crate::mtlx::MxEmission,
+        n_emission: u32,
+        thin_walled: u32,
+        slots: *const crate::mtlx::MxVal,
+        tables: *const f32,
+        ltc: *const f32,
+        geom: *const f32,
+        dirs: *const f32,
+        n_dirs: u32,
+        out: *mut f32,
+    );
+}
+
+/// The BSDL tables as the device reads them, concatenated.
+pub fn bsdl_tables() -> Vec<f32> {
+    crust_core::bsdl_energy_tables().concat()
+}
+
+/// The device's closure evaluator (`device/closure.h`) run on the host:
+/// `closures` resolved over `slots` at a shading point (`normal`, `tangent`,
+/// `v_world` toward the viewer, `front`), then `(Σ wᵢ fᵢ |cos|, mixture pdf)`
+/// toward each of `dirs`. What pins the device's tree walk and lobes to
+/// crust-core's `ResolvedClosure`.
+#[allow(clippy::too_many_arguments)]
+pub fn closure_probe(
+    closures: &crate::mtlx::EncodedClosures,
+    slots: &[crust_core::mtlx::Val],
+    normal: [f32; 3],
+    tangent: [f32; 3],
+    v_world: [f32; 3],
+    luma: [f32; 3],
+    front: bool,
+    dirs: &[[f32; 3]],
+) -> Vec<([f32; 3], f32)> {
+    let slots: Vec<_> = slots
+        .iter()
+        .map(|v| crate::mtlx::MxVal {
+            v: v.v,
+            arity: u32::from(v.arity),
+        })
+        .collect();
+    let tables = bsdl_tables();
+    let geom = [
+        normal[0],
+        normal[1],
+        normal[2],
+        tangent[0],
+        tangent[1],
+        tangent[2],
+        v_world[0],
+        v_world[1],
+        v_world[2],
+        luma[0],
+        luma[1],
+        luma[2],
+        f32::from(u8::from(front)),
+    ];
+    let mut out = vec![0.0f32; dirs.len() * 4];
+    // SAFETY: every pointer borrows a live slice of the count passed beside
+    // it (or a fixed-size array the shim reads within); `out` holds the
+    // `4 · dirs.len()` floats it writes; slot and node indices come from a
+    // well-formed program and tree.
+    #[allow(unsafe_code)]
+    unsafe {
+        crust_closure_probe(
+            closures.nodes.as_ptr(),
+            closures.root,
+            closures.emission.as_ptr(),
+            closures.emission.len() as u32,
+            closures.thin_walled,
+            slots.as_ptr(),
+            tables.as_ptr(),
+            crust_core::FUZZ_LTC_TABLE.as_ptr().cast(),
+            geom.as_ptr(),
+            dirs.as_ptr().cast(),
+            dirs.len() as u32,
+            out.as_mut_ptr(),
+        )
+    };
+    out.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| ([c[0], c[1], c[2]], c[3]))
+        .collect()
+}
+
 /// What one OptiX render takes besides the scene.
 #[derive(Clone, Copy, Debug)]
 pub struct Launch {
@@ -208,6 +306,11 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
         return Err("nothing to render: an empty image".into());
     }
     let l = &flat.lights;
+    let bsdl = if flat.mtlx.materials.is_empty() {
+        Vec::new()
+    } else {
+        bsdl_tables()
+    };
     let scene = CScene {
         tris: slice(&flat.triangles, "triangles")?,
         mats: slice(&flat.materials, "materials")?,
@@ -225,6 +328,13 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
         tiles: slice(&flat.textures.tiles, "tiles")?,
         textures: slice(&flat.textures.textures, "textures")?,
         inputs: slice(&flat.textures.inputs, "texture inputs")?,
+        mtlx: slice(&flat.mtlx.materials, "MaterialX materials")?,
+        mx_consts: slice(&flat.mtlx.consts, "MaterialX constants")?,
+        mx_ops: slice(&flat.mtlx.ops, "MaterialX ops")?,
+        mx_imms: slice(&flat.mtlx.imms, "MaterialX immediates")?,
+        mx_nodes: slice(&flat.mtlx.nodes, "closure nodes")?,
+        mx_emission: slice(&flat.mtlx.emission, "EDF terms")?,
+        bsdl: slice(&bsdl, "BSDL tables")?,
         p_emitters: l.p_emitters,
         p_infinite: l.p_infinite,
         env_w: ENV_W as u32,
@@ -275,10 +385,10 @@ mod tests {
     #[test]
     fn scene_layout_matches_c() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(offset_of!(super::CScene, cam), 272);
-        assert_eq!(offset_of!(super::CScene, width), 320);
-        assert_eq!(offset_of!(super::CScene, clamp), 340);
-        assert_eq!(offset_of!(super::CScene, module), 352);
-        assert_eq!(size_of::<super::CScene>(), 368);
+        assert_eq!(offset_of!(super::CScene, cam), 384);
+        assert_eq!(offset_of!(super::CScene, width), 432);
+        assert_eq!(offset_of!(super::CScene, clamp), 452);
+        assert_eq!(offset_of!(super::CScene, module), 464);
+        assert_eq!(size_of::<super::CScene>(), 480);
     }
 }

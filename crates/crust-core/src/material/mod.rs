@@ -18,6 +18,7 @@ pub mod materialx;
 pub use materialx::MtlxMaterial;
 pub mod displacement;
 pub mod preview_surface;
+pub use closure::ResolvedClosure;
 pub use displacement::{DispRemap, Displacement, DisplacementValue, VertexCtx, VertexField};
 pub use preview_surface::PreviewSurface;
 
@@ -26,3 +27,11 @@ pub use preview_surface::PreviewSurface;
 /// backend uploads to evaluate the fuzz exactly as the CPU does.
 pub const FUZZ_LTC_N: usize = ltc_sheen_table::N;
 pub static FUZZ_LTC_TABLE: &[[f32; 3]] = &ltc_sheen_table::LTC_SHEEN_VOLUME;
+
+/// BSDL's baked energy tables, in the order a device backend uploads them:
+/// GGX (`16 × 16`), then the dielectric reflect-front, reflect-back,
+/// both-front and both-back tables (`32 × 16 × 16` each). Layout and axes:
+/// `closure::bsdl_tables`.
+pub fn bsdl_energy_tables() -> [&'static [f32]; 5] {
+    closure::bsdl_energy_tables()
+}

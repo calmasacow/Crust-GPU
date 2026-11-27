@@ -686,8 +686,10 @@ crust render -i scene.usda -s 1024 --device optix -o out.exr
 The GPU path renders the beauty of a subset of what the CPU does: OpenPBR's base slab
 (diffuse, specular, metal), its coat, fuzz, transmission (thick, dispersive or
 thin-walled) and emission; `UsdPreviewSurface` with its UV/UDIM textures and normal
-map, filtered as the CPU filters them; meshes, and spheres, disks and tubes as fine
-triangle meshes; rect, sphere, disk and cylinder lights, dome lights and distant lights,
+map, filtered as the CPU filters them; MaterialX materials whose BSDF tree is built from
+diffuse (Oren–Nayar, EON, Burley), dielectric, conductor, generalized Schlick and sheen
+leaves — which is what `open_pbr_surface`, `standard_surface` and `gltf_pbr` expand to —
+with their EDFs; meshes, and spheres, disks and tubes as fine triangle meshes; rect, sphere, disk and cylinder lights, dome lights and distant lights,
 each sampled directly and weighted against BSDF sampling. It takes exactly `-s` samples
 per pixel (no adaptive stop) and honours `--indirect-clamp` and the maximum depth as the
 CPU does, and draws its samples from the CPU's Sobol sequence, so an unclamped render
@@ -695,8 +697,8 @@ converges to the same image with the same noise level, though not the same noise
 pattern pixel for pixel.
 
 What it renders only approximately is named, one warning line per kind, before the
-render starts: MaterialX materials shade as grey, streamed `.tx` and Ptex textures
-read their fallback, the subsurface and thin-film lobes are dropped, a scattering glass
+render starts: MaterialX materials with a subsurface, translucent or hair leaf, a thin
+film or a volume shade as grey, streamed `.tx` and Ptex textures read their fallback, the subsurface and thin-film lobes are dropped, a scattering glass
 interior only absorbs, curves are dropped, shaped or textured lights emit uniformly,
 cutouts are opaque, moving geometry is frozen at shutter open, and an orthographic or
 depth-of-field camera is a pinhole. Render products (AOVs), `--region`, volumes and

@@ -47,7 +47,8 @@ struct GpuMaterial {
     float interior_sigma_t[3];
     uint32_t dispersion;
     uint32_t first_input, n_inputs;
-    uint32_t _pad[3];
+    uint32_t mtlx;  // index into the MaterialX table, ~0: none
+    uint32_t _pad[2];
 };
 
 struct GpuLevel { uint32_t offset, width, height, _pad; };
@@ -69,6 +70,16 @@ struct GpuDistant {
     float cos_max;
     float radiance[3];
     float pdf;
+};
+
+#include "closure.h"
+
+// One MaterialX material: its program's ranges in the shared constant, op
+// and immediate pools, its closure tree's in the node and EDF pools.
+struct GpuMtlx {
+    uint32_t first_const, n_consts, first_op, n_ops;
+    uint32_t root, first_node, first_emission, n_emission;
+    uint32_t thin_walled, can_emit, _pad[2];
 };
 
 // A borrowed host slice: a struct of its own, as Rust's `Slice<T>` is, so
@@ -93,6 +104,13 @@ struct CrustOptixScene {
     SLICE(GpuTile, tiles);
     SLICE(GpuTexture, textures);
     SLICE(GpuTexInput, inputs);
+    SLICE(GpuMtlx, mtlx);
+    SLICE(MxVal, mx_consts);
+    SLICE(MxOp, mx_ops);
+    SLICE(MxImm, mx_imms);
+    SLICE(MxNode, mx_nodes);
+    SLICE(MxEmission, mx_emission);
+    SLICE(float, bsdl);
     float p_emitters, p_infinite;
     uint32_t env_w, env_h;
     float cam[4][3];  // origin, lower-left corner, horizontal, vertical
@@ -109,11 +127,11 @@ static_assert(sizeof(GpuMaterial) == 176, "GpuMaterial layout");
 static_assert(sizeof(GpuDistant) == 32, "GpuDistant layout");
 static_assert(sizeof(GpuTexture) == 64, "GpuTexture layout");
 static_assert(sizeof(GpuTexInput) == 80, "GpuTexInput layout");
-#endif
-#include "mtlx.h"
-#ifdef __cplusplus
 static_assert(sizeof(MxVal) == 20, "MxVal layout");
 static_assert(sizeof(MxOp) == 32, "MxOp layout");
 static_assert(sizeof(MxImm) == 64, "MxImm layout");
-static_assert(sizeof(CrustOptixScene) == 368, "CrustOptixScene layout: see optix.rs");
+static_assert(sizeof(MxNode) == 68, "MxNode layout");
+static_assert(sizeof(MxEmission) == 20, "MxEmission layout");
+static_assert(sizeof(GpuMtlx) == 48, "GpuMtlx layout");
+static_assert(sizeof(CrustOptixScene) == 480, "CrustOptixScene layout: see optix.rs");
 #endif

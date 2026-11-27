@@ -37,6 +37,9 @@ __device__ __forceinline__ float pow5(float x) { float x2 = x * x; return x2 * x
 #define K_RR 5
 #define K_THIN 10
 
+// The slots one MaterialX program may fill (`crust_gpu::MX_MAX_SLOTS`).
+#define MX_MAX_SLOTS 128
+
 // ---- OpenPBR base slab (brdf.rs / openpbr/lobes.rs) ------------------------
 #define EON_A (0.5f - 2.0f / (3.0f * PI))
 #define EON_B (2.0f / 3.0f - 28.0f / (15.0f * PI))
@@ -838,6 +841,28 @@ extern "C" __global__ void __raygen__path() {
             uv_width = width_hit / fmaxf(c, 0.2f) * tri.uv_density;
         }
         const GpuMaterial m = shade_material(params.mats[tri.material], tri, h.b1, h.b2, uv_width);
+        // A MaterialX material: its program run at the hit, as
+        // materialx.rs `run_at` fills `ShadeCtx` — the interpolated normal
+        // turned toward the ray, the chart's tangent, the incoming direction.
+        const bool is_mx = m.mtlx != 0xffffffffu;
+        MxVal mxs[MX_MAX_SLOTS];
+        V3 mx_n = v3s(0.f), mx_t = v3s(0.f);
+        bool mx_front = true;
+        if (is_mx) {
+            const GpuMtlx& gm = params.mtlx[m.mtlx];
+            V3 si = tri_shading_normal(tri, h.b1, h.b2);
+            mx_front = dot(si, d) < 0.f;
+            mx_n = mx_front ? si : si * -1.f;
+            mx_t = tri_tangent(tri);
+            float b0m = 1.f - h.b1 - h.b2;
+            V3 pm = o + d * h.t;
+            MxCtx c = {{b0m * tri.uv[0][0] + h.b1 * tri.uv[1][0] + h.b2 * tri.uv[2][0],
+                        b0m * tri.uv[0][1] + h.b1 * tri.uv[1][1] + h.b2 * tri.uv[2][1]},
+                       {mx_n.x, mx_n.y, mx_n.z}, {mx_t.x, mx_t.y, mx_t.z}, {d.x, d.y, d.z}, {pm.x, pm.y, pm.z},
+                       uv_width};
+            mx_eval(params.mx_consts + gm.first_const, gm.n_consts, params.mx_ops + gm.first_op, gm.n_ops,
+                    params.mx_imms, c, mxs);
+        }
         V3 ng;
         tri_area(tri, ng);
         // A thin wall the path could pass: pass or meet, by the coin the CPU
@@ -858,6 +883,15 @@ extern "C" __global__ void __raygen__path() {
             beta = beta * (1.f / (1.f - q));
         }
         V3 Le = emitted(tri, m, ng, d * -1.f, h.b1, h.b2);
+        if (is_mx && params.mtlx[m.mtlx].can_emit) {
+            // Never a light-list entry: found by bounces alone, at full weight
+            // (MtlxMaterial's `emitted_at`).
+            const GpuMtlx& gm = params.mtlx[m.mtlx];
+            MxClosures cl = {params.mx_nodes + gm.first_node, gm.root, params.mx_emission + gm.first_emission,
+                             gm.n_emission, gm.thin_walled};
+            C3 e = mx_emission(cl, mxs, fabsf(dot(d, mx_n)));
+            Le = Le + v3(e.x, e.y, e.z);
+        }
         if (Le.x > 0.f || Le.y > 0.f || Le.z > 0.f) {
             float w = prev_pdf > 0.f ? power_heuristic(prev_pdf, emitter_pdf(h.tri, d, h.t)) : 1.f;
             L = L + beta * Le * w;
@@ -888,6 +922,55 @@ extern "C" __global__ void __raygen__path() {
         // on the GPU, so `records.len() + crossings` is the depth).
         const QmcState vtx = qmc_domain(path, (int)depth);
 
+        float spread = 1.f;
+        bool refracted = false;
+        if (is_mx) {
+            const GpuMtlx& gm = params.mtlx[m.mtlx];
+            MxClosures cl = {params.mx_nodes + gm.first_node, gm.root, params.mx_emission + gm.first_emission,
+                             gm.n_emission, gm.thin_walled};
+            MxWalk w;
+            w.s = mxs;
+            w.tables = params.bsdl;
+            w.ltc = params.fuzz_ltc;
+            w.normal = c3(mx_n.x, mx_n.y, mx_n.z);
+            w.tangent = c3(mx_t.x, mx_t.y, mx_t.z);
+            w.v_world = c3(-d.x, -d.y, -d.z);
+            w.luma = c3(0.2126f, 0.7152f, 0.0722f);
+            w.front = mx_front;
+            w.thin_walled = gm.thin_walled != 0xffffffffu && mxs[gm.thin_walled].v[0] > 0.5f;
+            MxResolved r;
+            mx_resolve(cl, w, r);
+            if (r.len == 0) break;
+            if (params.p_emitters + params.p_infinite > 0.f) {
+                float nee[4];
+                qmc_draw_f32(qmc_domain(vtx, K_NEE), nee);
+                LightSample ls = sample_light(p, nee);
+                if (ls.pdf > 0.f) {
+                    float bp;
+                    C3 fv = mx_eval(r, c3(ls.wi.x, ls.wi.y, ls.wi.z), bp);
+                    if (fv.x > 0.f || fv.y > 0.f || fv.z > 0.f) {
+                        V3 vis = shadow(p, ls.wi, ls.infinite ? 1e30f : ls.dist * (1.f - 1e-4f) - T_MIN);
+                        if (vis.x > 0.f || vis.y > 0.f || vis.z > 0.f) {
+                            bool twin = !ls.infinite || depth + 1 < params.max_depth;
+                            float wgt = twin ? power_heuristic(ls.pdf, fmaxf(bp, 1e-4f)) : 1.f;
+                            Lv = Lv + beta * v3(fv.x, fv.y, fv.z) * vis * ls.Le * (wgt / ls.pdf);
+                        }
+                    }
+                }
+            }
+            float bs[4];
+            qmc_draw_f32(qmc_domain(vtx, K_BSDF), bs);
+            MxSample smp = mx_sample(r, bs);
+            if (!smp.ok) break;
+            d = normalize(v3(smp.dir.x, smp.dir.y, smp.dir.z));
+            refracted = dot(d, ng) < 0.f;
+            if (!(smp.pdf > 0.f)) break;
+            beta = beta * v3(smp.value.x, smp.value.y, smp.value.z) * (1.f / smp.pdf);
+            // A delta (a thin wall's straight transmission) has no density
+            // to weigh a light it finds against.
+            prev_pdf = smp.delta ? 0.f : smp.pdf;
+            spread = smp.spread;
+        } else {
         // Next-event estimation. An infinite light at the last vertex has no
         // bounce-side twin (that bounce never collects the background).
         if (params.p_emitters + params.p_infinite > 0.f) {
@@ -920,7 +1003,6 @@ extern "C" __global__ void __raygen__path() {
         float c1 = lp.diffuse, c2 = c1 + lp.specular, c3 = c2 + lp.coat, c4 = c3 + lp.fuzz;
         // The angular width the sampled lobe adds to the cone
         // (transmission.rs `lobe_spread`: 2·alpha, saturating at 1).
-        float spread = 1.f;
         if (bs[0] < c1) {
             float r = sqrtf(bs[1]), phi = TAU * bs[2];
             ll = v3(r * cosf(phi), r * sinf(phi), sqrtf(fmaxf(0.f, 1.f - r * r)));
@@ -937,7 +1019,7 @@ extern "C" __global__ void __raygen__path() {
         }
         prev_pdf = pdf_bsdf(m, vl, ll, front);
         d = normalize(to_world(f, ll));
-        const bool refracted = ll.z < 0.f;
+        refracted = ll.z < 0.f;
         // A direction on the wrong side of the true surface is lost (the
         // shading normal's leak), whichever side it was meant for.
         if (!(prev_pdf > 0.f) || (dot(d, ng) > 0.f) == refracted) break;
@@ -953,6 +1035,7 @@ extern "C" __global__ void __raygen__path() {
             }
         }
 
+        }
         if (depth >= 3) {
             float q = fminf(fmaxf(maxc(beta), 0.05f), 1.f);
             if (q < 1.f) {

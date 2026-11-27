@@ -285,3 +285,191 @@ impl Encoded {
         self.consts.len() + self.ops.len()
     }
 }
+
+/// `MxNode` in `device/closure.h`: one closure-tree node, a leaf's BSDF
+/// inline.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MxNode {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub slot: u32,
+    pub bsdf: u32,
+    pub sub: u32,
+    pub weight: u32,
+    pub normal: u32,
+    pub tangent: u32,
+    pub rotation: u32,
+    pub p: [u32; 5],
+    pub film_thickness: u32,
+    pub film_ior: u32,
+}
+
+/// `MxEmission`: an EDF term, `f0 = NONE` without a falloff.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct MxEmission {
+    pub color: u32,
+    pub weight: u32,
+    pub f0: u32,
+    pub f90: u32,
+    pub exponent: u32,
+}
+
+/// A closure tree, encoded, or why the device cannot take it.
+#[derive(Clone, Debug, Default)]
+pub struct EncodedClosures {
+    pub nodes: Vec<MxNode>,
+    pub root: u32,
+    pub emission: Vec<MxEmission>,
+    pub thin_walled: u32,
+}
+
+/// What keeps a MaterialX material off the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A `subsurface_bsdf`, `translucent_bsdf` or `chiang_hair_bsdf` leaf.
+    Leaf(&'static str),
+    /// A thin film on a specular leaf.
+    ThinFilm,
+    /// An interior volume (VDF).
+    Volume,
+}
+
+impl EncodedClosures {
+    pub fn new(c: &crust_core::mtlx::Closures) -> Result<EncodedClosures, Refused> {
+        use crust_core::mtlx::{Bsdf, Closure, DiffuseModel, ScatterMode, SheenMode};
+        if c.volume.is_some() {
+            return Err(Refused::Volume);
+        }
+        let mode = |m: &ScatterMode| match m {
+            ScatterMode::R => 0,
+            ScatterMode::T => 1,
+            ScatterMode::RT => 2,
+        };
+        let mut nodes = Vec::with_capacity(c.nodes.len());
+        for n in &c.nodes {
+            let mut o = MxNode {
+                normal: NONE,
+                tangent: NONE,
+                rotation: NONE,
+                film_thickness: NONE,
+                film_ior: NONE,
+                ..Default::default()
+            };
+            match n {
+                Closure::Leaf(leaf) => {
+                    o.kind = 0;
+                    o.weight = leaf.weight;
+                    o.normal = leaf.normal.unwrap_or(NONE);
+                    o.tangent = leaf.tangent.unwrap_or(NONE);
+                    o.rotation = leaf.rotation.unwrap_or(NONE);
+                    let film = |f: &Option<crust_core::mtlx::ThinFilm>| f.is_some();
+                    match &leaf.bsdf {
+                        Bsdf::Diffuse {
+                            model,
+                            color,
+                            roughness,
+                        } => {
+                            o.bsdf = 0;
+                            o.sub = match model {
+                                DiffuseModel::OrenNayar => 0,
+                                DiffuseModel::Eon => 1,
+                                DiffuseModel::Burley => 2,
+                            };
+                            o.p[..2].copy_from_slice(&[*color, *roughness]);
+                        }
+                        Bsdf::Dielectric {
+                            tint,
+                            ior,
+                            roughness,
+                            mode: m,
+                            thin_film,
+                            ..
+                        } => {
+                            if film(thin_film) {
+                                return Err(Refused::ThinFilm);
+                            }
+                            o.bsdf = 1;
+                            o.sub = mode(m);
+                            o.p[..3].copy_from_slice(&[*tint, *ior, *roughness]);
+                        }
+                        Bsdf::Conductor {
+                            ior,
+                            extinction,
+                            roughness,
+                            thin_film,
+                        } => {
+                            if film(thin_film) {
+                                return Err(Refused::ThinFilm);
+                            }
+                            o.bsdf = 2;
+                            o.p[..3].copy_from_slice(&[*ior, *extinction, *roughness]);
+                        }
+                        Bsdf::Schlick {
+                            color0,
+                            color82,
+                            color90,
+                            exponent,
+                            roughness,
+                            mode: m,
+                            thin_film,
+                        } => {
+                            if film(thin_film) {
+                                return Err(Refused::ThinFilm);
+                            }
+                            o.bsdf = 3;
+                            o.sub = mode(m);
+                            o.p = [*color0, *color82, *color90, *exponent, *roughness];
+                        }
+                        Bsdf::Sheen {
+                            color,
+                            roughness,
+                            mode: m,
+                        } => {
+                            o.bsdf = 4;
+                            o.sub = u32::from(*m == SheenMode::Zeltner);
+                            o.p[..2].copy_from_slice(&[*color, *roughness]);
+                        }
+                        other => return Err(Refused::Leaf(other.category())),
+                    }
+                }
+                Closure::Layer { top, base } => {
+                    o.kind = 1;
+                    (o.a, o.b) = (*top, *base);
+                }
+                Closure::Mix { fg, bg, mix } => {
+                    o.kind = 2;
+                    (o.a, o.b, o.slot) = (*fg, *bg, *mix);
+                }
+                Closure::Add { a, b } => {
+                    o.kind = 3;
+                    (o.a, o.b) = (*a, *b);
+                }
+                Closure::Multiply { input, weight } => {
+                    o.kind = 4;
+                    (o.a, o.slot) = (*input, *weight);
+                }
+                Closure::Empty => o.kind = 5,
+            }
+            nodes.push(o);
+        }
+        Ok(EncodedClosures {
+            nodes,
+            root: c.root.unwrap_or(NONE),
+            emission: c
+                .emission
+                .iter()
+                .map(|e| MxEmission {
+                    color: e.color,
+                    weight: e.weight,
+                    f0: e.falloff.map_or(NONE, |f| f.color0),
+                    f90: e.falloff.map_or(NONE, |f| f.color90),
+                    exponent: e.falloff.map_or(NONE, |f| f.exponent),
+                })
+                .collect(),
+            thin_walled: c.thin_walled.unwrap_or(NONE),
+        })
+    }
+}

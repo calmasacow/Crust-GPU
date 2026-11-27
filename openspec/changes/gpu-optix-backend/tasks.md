@@ -47,5 +47,14 @@
       Verified by `optix::textured` on `samples/usdpreview_textured.usda`.
       Streamed `.tx` and Ptex stay CPU-only (reported, fallback read); cutouts
       and non-`st` charts are ignored (reported).
-- [ ] 4.5 MaterialX: `crust-mtlx` `Program` → CUDA through NVRTC.
+- [x] 4.5 MaterialX, core BSDFs: the pattern program interpreted on the device
+      (`device/mtlx.h`, pinned to crust-mtlx's interpreter over every sample
+      program: 244,704 slots, 244,546 bitwise) and the closure tree resolved,
+      evaluated and sampled as crust-core's `ResolvedClosure` does
+      (`device/closure.h`: diffuse, dielectric, conductor, Schlick, sheen,
+      layer/mix/add/multiply, EDFs; BSDL's tables uploaded as-is; 19,152
+      value/density pairs agree). End to end: `optix::materialx_basic`,
+      `materialx_surfaces` (less its volume sphere), `materialx_emissive`.
+  - [ ] 4.5b Subsurface, translucent and Chiang hair leaves; thin films;
+        interior volumes (VDF).
 - [ ] 4.6 A second backend on the same `FlatScene` (HIP/HIPRT or Vulkan ray query).

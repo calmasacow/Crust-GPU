@@ -22,6 +22,13 @@ struct Params {
     const GpuTile* tiles;
     const GpuTexture* textures;
     const GpuTexInput* inputs;
+    const GpuMtlx* mtlx;
+    const MxVal* mx_consts;
+    const MxOp* mx_ops;
+    const MxImm* mx_imms;
+    const MxNode* mx_nodes;
+    const MxEmission* mx_emission;
+    const float* bsdl;
     uint32_t n_emitters, n_distant;
     float p_emitters, p_infinite;
     unsigned env_w, env_h;

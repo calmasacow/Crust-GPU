@@ -221,6 +221,30 @@ mod optix {
         matches_cpu("usdpreview_textured.usda", 128, 96, 512);
     }
 
+    /// MaterialX: layered dielectric over Oren-Nayar, a conductor, a mix,
+    /// image-driven inputs — the device's program and closure tree.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn materialx_basic() {
+        matches_cpu("materialx_basic.usda", 128, 72, 512);
+    }
+
+    /// MaterialX surface nodes: open_pbr_surface, standard_surface and
+    /// gltf_pbr expanded into their closure trees — less the glTF ruby,
+    /// whose volume the device does not render (`tests/scenes`' override).
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn materialx_surfaces() {
+        matches_cpu("materialx_surfaces_device.usda", 128, 80, 512);
+    }
+
+    /// MaterialX EDFs: emission found by bounces alone, at full weight.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn materialx_emissive() {
+        matches_cpu("materialx_emissive.usda", 128, 72, 512);
+    }
+
     /// A rect light: emitter NEE and its bounce-side MIS twin.
     #[test]
     #[ignore = "needs an NVIDIA GPU with OptiX"]
