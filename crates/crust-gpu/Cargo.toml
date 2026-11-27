@@ -27,6 +27,9 @@ openqmc-rs = "0.2.4"
 # Decodes the test scenes' textures, as the CLI does: without it
 # `Scene::from_usd` reads every texture as its fallback.
 crust-assets = { path = "../crust-assets" }
+# `tests/mtlx.rs` compiles MaterialX fixtures as crust-jit's tests do.
+crust-mtlx = { path = "../crust-mtlx" }
+glam.workspace = true
 
 [build-dependencies]
 cc = { version = "1.2", optional = true }

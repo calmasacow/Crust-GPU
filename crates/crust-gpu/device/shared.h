@@ -109,5 +109,11 @@ static_assert(sizeof(GpuMaterial) == 176, "GpuMaterial layout");
 static_assert(sizeof(GpuDistant) == 32, "GpuDistant layout");
 static_assert(sizeof(GpuTexture) == 64, "GpuTexture layout");
 static_assert(sizeof(GpuTexInput) == 80, "GpuTexInput layout");
+#endif
+#include "mtlx.h"
+#ifdef __cplusplus
+static_assert(sizeof(MxVal) == 20, "MxVal layout");
+static_assert(sizeof(MxOp) == 32, "MxOp layout");
+static_assert(sizeof(MxImm) == 64, "MxImm layout");
 static_assert(sizeof(CrustOptixScene) == 368, "CrustOptixScene layout: see optix.rs");
 #endif

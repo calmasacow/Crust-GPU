@@ -6,6 +6,7 @@
 //! (`optix::render`) is the crate's only audited `unsafe` block.
 #![deny(unsafe_code)]
 
+pub mod mtlx;
 #[cfg(feature = "optix")]
 pub mod optix;
 mod scene;

@@ -584,6 +584,8 @@ dependencies = [
  "cc",
  "crust-assets",
  "crust-core",
+ "crust-mtlx",
+ "glam",
  "openqmc-rs",
 ]
 

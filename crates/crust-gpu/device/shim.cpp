@@ -11,6 +11,7 @@
 #include <vector>
 #include "params.h"
 #include "qmc.h"
+#include "mtlx.h"
 
 namespace {
 struct Fail {
@@ -29,7 +30,7 @@ struct Fail {
     do {                                                                                       \
         OptixResult r_ = (x);                                                                  \
         if (r_ != OPTIX_SUCCESS) {                                                             \
-            Fail f; snprintf(f.msg, sizeof f.msg, "%s: %s (%s)", #x, optixGetErrorName(r_), log); \
+            Fail f; snprintf(f.msg, sizeof f.msg, "%s: %s (%s)", #x, optixGetErrorName(r_), oxlog); \
             throw f;                                                                           \
         }                                                                                      \
     } while (0)
@@ -57,8 +58,8 @@ template <class T> struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) Record {
 };
 struct Empty {};
 
-char log[2048];
-size_t log_len = sizeof log;
+char oxlog[2048];
+size_t oxlog_len = sizeof oxlog;
 
 void render(const CrustOptixScene& s, float* out) {
     Arena arena;
@@ -68,8 +69,8 @@ void render(const CrustOptixScene& s, float* out) {
     OptixDeviceContextOptions copts = {};
     // Driver messages (levels 1-2: fatal, error) land in the error text.
     copts.logCallbackFunction = [](unsigned, const char* tag, const char* msg, void*) {
-        size_t n = strlen(log);
-        snprintf(log + n, sizeof log - n, "[%s] %s ", tag, msg);
+        size_t n = strlen(oxlog);
+        snprintf(oxlog + n, sizeof oxlog - n, "[%s] %s ", tag, msg);
     };
     copts.logCallbackLevel = 2;
     OX(optixDeviceContextCreate(nullptr, &copts, &ctx));
@@ -143,9 +144,9 @@ void render(const CrustOptixScene& s, float* out) {
     po.pipelineLaunchParamsVariableName = "params";
     po.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
     OptixModule module = nullptr;
-    log[0] = 0;
-    log_len = sizeof log;
-    OX(optixModuleCreate(ctx, &mo, &po, s.module, s.module_len, log, &log_len, &module));
+    oxlog[0] = 0;
+    oxlog_len = sizeof oxlog;
+    OX(optixModuleCreate(ctx, &mo, &po, s.module, s.module_len, oxlog, &oxlog_len, &module));
 
     OptixProgramGroupDesc desc[3] = {};
     desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -157,14 +158,14 @@ void render(const CrustOptixScene& s, float* out) {
     desc[2].hitgroup.entryFunctionNameCH = "__closesthit__tri";
     OptixProgramGroupOptions pgo = {};
     OptixProgramGroup groups[3];
-    log_len = sizeof log;
-    OX(optixProgramGroupCreate(ctx, desc, 3, &pgo, log, &log_len, groups));
+    oxlog_len = sizeof oxlog;
+    OX(optixProgramGroupCreate(ctx, desc, 3, &pgo, oxlog, &oxlog_len, groups));
 
     OptixPipelineLinkOptions lo = {};
     lo.maxTraceDepth = 1;
     OptixPipeline pipe = nullptr;
-    log_len = sizeof log;
-    OX(optixPipelineCreate(ctx, &po, &lo, groups, 3, log, &log_len, &pipe));
+    oxlog_len = sizeof oxlog;
+    OX(optixPipelineCreate(ctx, &po, &lo, groups, 3, oxlog, &oxlog_len, &pipe));
     OptixStackSizes ss = {};
     for (auto g : groups) OX(optixUtilAccumulateStackSizes(g, &ss, pipe));
     unsigned dcT, dcS, cont;
@@ -223,7 +224,7 @@ void render(const CrustOptixScene& s, float* out) {
     for (uint32_t i = 0; i < s.mats.len; ++i) p.has_thin_walls |= (s.mats.ptr[i].flags & MAT_THIN_WALLED) != 0;
     p.accum = d_acc;
     Params* d_p = arena.alloc<Params>(sizeof(Params));
-    log[0] = 0;
+    oxlog[0] = 0;
     for (uint32_t i = 0; i < s.spp; ++i) {
         p.sample = i;
         CU(cudaMemcpy(d_p, &p, sizeof p, cudaMemcpyHostToDevice));
@@ -241,7 +242,7 @@ void render(const CrustOptixScene& s, float* out) {
 // Renders `s` into `out` (width*height RGBA, rows bottom-up, A = sample
 // count). Returns 0, or non-zero with a message in `err`.
 extern "C" int crust_optix_render(const CrustOptixScene* s, float* out, char* err, size_t err_len) {
-    log[0] = 0;
+    oxlog[0] = 0;
     try {
         render(*s, out);
         return 0;
@@ -261,4 +262,15 @@ extern "C" void crust_qmc_probe(int32_t x, int32_t y, int32_t frame, int32_t sam
     for (uint32_t i = 0; i < n; ++i) s = qmc_domain(s, keys[i]);
     qmc_draw(s, out);
     out[4] = qmc_pcg_output(qmc_pcg_transition(s.pattern_id + s.sample_id));
+}
+
+// The device's MaterialX evaluator, run on the host: `tests/mtlx.rs` pins it
+// to crust-mtlx's interpreter. Textures call back into Rust.
+extern "C" void crust_mtlx_texture(uint32_t index, float u, float v, float width, float* out);
+void mx_texture(uint32_t index, float u, float v, float width, float out[4]) {
+    crust_mtlx_texture(index, u, v, width, out);
+}
+extern "C" void crust_mtlx_probe(const MxVal* consts, uint32_t n_consts, const MxOp* ops, uint32_t n_ops,
+                                 const MxImm* imm, const MxCtx* ctx, MxVal* slots) {
+    mx_eval(consts, n_consts, ops, n_ops, imm, *ctx, slots);
 }

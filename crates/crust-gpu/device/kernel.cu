@@ -149,6 +149,17 @@ __device__ V4 tex_eval(const GpuTexture& tx, float u, float v, float width) {
     return out;
 }
 
+// The MaterialX evaluator's texture hook (`device/mtlx.h`): `Texture::eval`
+// of texture `index`, as the CPU's `UvTexture` answers it.
+__host__ __device__ void mx_texture(uint32_t index, float u, float v, float width, float out[4]) {
+#ifdef __CUDA_ARCH__
+    V4 t = tex_eval(params.textures[index], u, v, width);
+    out[0] = t.x; out[1] = t.y; out[2] = t.z; out[3] = t.w;
+#else
+    out[0] = out[1] = out[2] = 0.f; out[3] = 1.f;
+#endif
+}
+
 // `Wrap::apply`; false for `black` outside [0, 1].
 __device__ bool wrap_apply(unsigned w, float& x) {
     const float TOP = 1.f - 1.1920929e-7f;

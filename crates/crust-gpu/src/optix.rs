@@ -103,6 +103,86 @@ pub fn qmc_probe(x: i32, y: i32, frame: i32, sample: i32, keys: &[i32]) -> ([u32
     ([out[0], out[1], out[2], out[3]], out[4])
 }
 
+#[allow(unsafe_code)] // the shim's host copy of the device MaterialX evaluator
+unsafe extern "C" {
+    fn crust_mtlx_probe(
+        consts: *const crate::mtlx::MxVal,
+        n_consts: u32,
+        ops: *const crate::mtlx::MxOp,
+        n_ops: u32,
+        imm: *const crate::mtlx::MxImm,
+        ctx: *const MxCtx,
+        slots: *mut crate::mtlx::MxVal,
+    );
+}
+
+/// `MxCtx` in `device/mtlx.h`: what a program reads at a hit.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MxCtx {
+    pub uv: [f32; 2],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 3],
+    pub view: [f32; 3],
+    pub position: [f32; 3],
+    pub uv_width: f32,
+}
+
+thread_local! {
+    static PROBE_TEXTURES: std::cell::RefCell<Vec<crust_core::TextureRef>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The device's texture callback when the evaluator runs on the host.
+#[unsafe(no_mangle)]
+#[allow(unsafe_code)] // called by the shim only, with `out` four floats
+extern "C" fn crust_mtlx_texture(index: u32, u: f32, v: f32, width: f32, out: *mut f32) {
+    let rgba = PROBE_TEXTURES.with(|t| {
+        t.borrow()
+            .get(index as usize)
+            .map_or([0.0, 0.0, 0.0, 1.0], |t| t.eval(u, v, width))
+    });
+    // SAFETY: the shim passes four writable floats.
+    unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), out, 4) };
+}
+
+/// The device's MaterialX evaluator (`device/mtlx.h`) run on the host over
+/// `program`, with textures sampled through their own `eval`: every slot,
+/// for comparison with `Program::eval`. What pins the encoding and the
+/// device's op semantics to crust-mtlx.
+pub fn mtlx_probe(program: &crust_core::mtlx::Program, ctx: MxCtx) -> Vec<crust_core::mtlx::Val> {
+    let mut textures = Vec::new();
+    let e = crate::mtlx::Encoded::new(program, |t| {
+        textures.push(t.clone());
+        Some(textures.len() as u32 - 1)
+    });
+    PROBE_TEXTURES.with(|t| *t.borrow_mut() = textures);
+    let mut slots = vec![crate::mtlx::MxVal::default(); e.slots().max(1)];
+    // SAFETY: every pointer borrows a live Vec of the count passed beside
+    // it; `slots` holds the `slots()` values the evaluator writes; operands
+    // are earlier slots (`Program::is_well_formed`).
+    #[allow(unsafe_code)]
+    unsafe {
+        crust_mtlx_probe(
+            e.consts.as_ptr(),
+            e.consts.len() as u32,
+            e.ops.as_ptr(),
+            e.ops.len() as u32,
+            e.imms.as_ptr(),
+            &ctx,
+            slots.as_mut_ptr(),
+        )
+    };
+    slots
+        .iter()
+        .take(e.slots())
+        .map(|s| crust_core::mtlx::Val {
+            v: s.v,
+            arity: s.arity as u8,
+        })
+        .collect()
+}
+
 /// What one OptiX render takes besides the scene.
 #[derive(Clone, Copy, Debug)]
 pub struct Launch {
