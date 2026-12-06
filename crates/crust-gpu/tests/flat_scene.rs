@@ -1,4 +1,4 @@
-use crust_core::Scene;
+use crust_core::{Scene, Vec3A};
 use std::path::PathBuf;
 
 /// A scene of this crate's own (`tests/scenes/`), else the repository's.
@@ -22,9 +22,9 @@ fn flattens_cornellbox() {
             .iter()
             .all(|t| (t.material as usize) < flat.materials.len())
     );
-    // Every flattened vertex lies inside the world's bounds; every normal is unit.
+    // Every top-level vertex lies inside the world's bounds; every normal is unit.
     let b = scene.world.bounds().expect("non-empty world");
-    for t in &flat.triangles {
+    for t in &flat.triangles[..flat.top_triangles] {
         for v in t.p {
             for k in 0..3 {
                 assert!(
@@ -276,22 +276,96 @@ mod optix {
     }
 }
 
-/// Instanced scenes flatten every placement, not only the first, and a
-/// prototype's parts keep their own materials.
+/// The instances, each placement's triangles moved into the world and named
+/// by its rule, are the world's flattened triangles (`visit_with_normals`),
+/// material for material; a prototype is stored once however often placed.
 #[test]
-fn instances_flatten_every_placement() {
-    for name in ["instancing.usda", "nested_instancing.usda"] {
+fn instances_reassemble_the_flattened_world() {
+    use crust_gpu::NO_ID;
+    for name in [
+        "cornellbox.usda",
+        "instancing.usda",
+        "nested_instancing.usda",
+    ] {
         let scene = Scene::from_usd(&sample(name)).expect(name);
         let flat = crust_gpu::FlatScene::from_scene(&scene);
-        let mut materials: Vec<_> = flat.triangles.iter().map(|t| t.material).collect();
-        materials.sort_unstable();
-        materials.dedup();
+        let key =
+            |p: [Vec3A; 3], m: u32| (p.map(|v| (v * 1e3).round().to_array().map(|x| x as i64)), m);
+
+        let mut want = Vec::new();
+        let last = std::cell::Cell::new(None);
+        scene.world.visit_with_normals(
+            0..u32::MAX,
+            crust_core::rt::RayMask::ALL,
+            |id, p| {
+                if let crust_core::rt::Piece::Triangle(t) = p {
+                    last.set(Some((id, t)));
+                }
+            },
+            |_, mask, _| {
+                if let Some((id, t)) = last.take()
+                    && mask.0 & 0xff != 0
+                {
+                    want.push(key(t, id));
+                }
+            },
+        );
+
+        let mut got = Vec::new();
+        for i in &flat.instances {
+            let row = |v: [f32; 3], k: usize| {
+                i.xf[k][0] * v[0] + i.xf[k][1] * v[1] + i.xf[k][2] * v[2] + i.xf[k][3]
+            };
+            for t in &flat.triangles[i.first as usize..(i.first + i.count) as usize] {
+                let m = if i.id_offset != NO_ID {
+                    i.id_offset + t.material
+                } else if i.geom_id != NO_ID {
+                    i.geom_id
+                } else {
+                    t.material
+                };
+                got.push(key(
+                    t.p.map(|v| Vec3A::new(row(v, 0), row(v, 1), row(v, 2))),
+                    m,
+                ));
+            }
+        }
+        want.sort();
+        got.sort();
         eprintln!(
-            "{name}: {} tris, {} distinct geom ids, {} materials; {:?}",
+            "{name}: {} stored, {} placed, {} instances; {:?}",
             flat.triangles.len(),
-            materials.len(),
-            flat.materials.len(),
+            got.len(),
+            flat.instances.len(),
             flat.unsupported
         );
+        assert_eq!(got.len(), want.len(), "{name}");
+        // On a 1e-3 grid: the two sides round differently (one transform
+        // composed, one applied in turn), so a vertex on a grid line may land
+        // one cell over — a handful in a scene, never a misplaced instance.
+        let missing = got
+            .iter()
+            .filter(|g| want.binary_search(g).is_err())
+            .count();
+        assert!(
+            missing * 1000 <= want.len(),
+            "{name}: {missing} placed triangles not in the flattened world"
+        );
+        let mats = |v: &[([[i64; 3]; 3], u32)]| {
+            let mut m: Vec<u32> = v.iter().map(|x| x.1).collect();
+            m.sort_unstable();
+            m
+        };
+        assert_eq!(mats(&got), mats(&want), "{name}: materials");
     }
+    // Instancing stores less than it places.
+    let flat = crust_gpu::FlatScene::from_scene(
+        &Scene::from_usd(&sample("nested_instancing.usda")).unwrap(),
+    );
+    let placed: u32 = flat.instances.iter().map(|i| i.count).sum();
+    assert!(
+        flat.triangles.len() * 4 < placed as usize,
+        "{} stored, {placed} placed",
+        flat.triangles.len()
+    );
 }

@@ -629,21 +629,63 @@ __device__ float tent(float u, float r) {
     return 0.5f + (u < 0.5f ? r * (sqrtf(2.f * u) - 1.f) : r * (1.f - sqrtf(2.f * (1.f - u))));
 }
 
-struct Hit { bool hit; float t; unsigned tri; float b1, b2; };
+// A hit: `w` is its triangle in world space under the material its
+// placement names; `tri` indexes the light tables (top-level triangles
+// only, ~0 inside a placement: no emitter lives there, the host bakes those).
+struct Hit { bool hit; float t; unsigned tri; float b1, b2; GpuTriangle w; };
 
+__device__ V3 xf_point(const float (*m)[4], V3 p) {
+    return v3(m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+              m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+              m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3]);
+}
+
+// ponytail: copies the 112-byte triangle per hit (and transforms it inside
+// a placement). Read through a pointer and transform lazily if the copy
+// shows up in a profile.
 __device__ Hit trace(V3 o, V3 d, unsigned mask, float tmax = 1e30f) {
-    unsigned p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+    unsigned p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0;
     optixTrace(params.handle, make_float3(o.x, o.y, o.z), make_float3(d.x, d.y, d.z), T_MIN, tmax, 0.f,
-               OptixVisibilityMask(mask), OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4);
-    return {p2 != 0, __uint_as_float(p0), p1, __uint_as_float(p3), __uint_as_float(p4)};
+               OptixVisibilityMask(mask), OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4, p5);
+    Hit h;
+    h.hit = p2 != 0;
+    h.t = __uint_as_float(p0);
+    h.b1 = __uint_as_float(p3);
+    h.b2 = __uint_as_float(p4);
+    h.tri = ~0u;
+    if (!h.hit) return h;
+    const GpuInstance& gi = params.instances[p1];
+    const unsigned i = gi.first + p5;
+    h.w = params.tris[i];
+    if (gi.identity) {
+        h.tri = i;
+        return h;
+    }
+    h.w.material = gi.id_offset != ~0u ? gi.id_offset + h.w.material : gi.geom_id != ~0u ? gi.geom_id : h.w.material;
+    h.w.uv_density *= gi.uv_scale;
+    // Normals by the inverse transpose: the cofactor matrix over det, whose
+    // magnitude normalising drops but whose sign (a mirror) it must keep.
+    const float (*m)[4] = gi.xf;
+    V3 c0 = cross(v3(m[0][1], m[1][1], m[2][1]), v3(m[0][2], m[1][2], m[2][2]));
+    V3 c1 = cross(v3(m[0][2], m[1][2], m[2][2]), v3(m[0][0], m[1][0], m[2][0]));
+    V3 c2 = cross(v3(m[0][0], m[1][0], m[2][0]), v3(m[0][1], m[1][1], m[2][1]));
+    const float sgn = dot(c0, v3(m[0][0], m[1][0], m[2][0])) < 0.f ? -1.f : 1.f;
+    for (int k = 0; k < 3; ++k) {
+        V3 p = xf_point(m, ld(h.w.p[k]));
+        V3 n = ld(h.w.n[k]);
+        n = normalize(c0 * n.x + c1 * n.y + c2 * n.z) * sgn;
+        h.w.p[k][0] = p.x; h.w.p[k][1] = p.y; h.w.p[k][2] = p.z;
+        h.w.n[k][0] = n.x; h.w.n[k][1] = n.y; h.w.n[k][2] = n.z;
+    }
+    return h;
 }
 
 __device__ bool occluded(V3 o, V3 d, float tmax) {
-    unsigned p0 = 0, p1 = 0, p2 = 1, p3 = 0, p4 = 0;
+    unsigned p0 = 0, p1 = 0, p2 = 1, p3 = 0, p4 = 0, p5 = 0;
     optixTrace(params.handle, make_float3(o.x, o.y, o.z), make_float3(d.x, d.y, d.z), T_MIN, tmax, 0.f,
                OptixVisibilityMask(MASK_SHADOW),
                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0, 1, 0, p0, p1, p2, p3,
-               p4);
+               p4, p5);
     return p2 != 0;
 }
 
@@ -662,7 +704,7 @@ __device__ V3 shadow(V3 o, V3 d, float tmax) {
     for (int crossing = 0; crossing < 256; ++crossing) {
         Hit h = trace(o, d, MASK_SHADOW, tmax);
         if (!h.hit) return kept;
-        const GpuTriangle& t = params.tris[h.tri];
+        const GpuTriangle& t = h.w;
         const GpuMaterial& m = params.mats[t.material];
         if (!(m.flags & MAT_THIN_WALLED)) return v3s(0.f);
         float c = fabsf(dot(d, tri_shading_normal(t, h.b1, h.b2)));
@@ -692,7 +734,7 @@ __device__ bool sss_trace_owner(uint32_t owner, C3 pos0, C3 dir0, float t_min, f
         if (!h.hit) return false;
         float t = h.t + shift;
         if (t >= t_max) return false;
-        const GpuTriangle& tri = params.tris[h.tri];
+        const GpuTriangle& tri = h.w;
         if (tri.material == owner) {
             V3 ns = tri_shading_normal(tri, h.b1, h.b2), ng;
             tri_area(tri, ng);
@@ -737,7 +779,7 @@ __device__ V3 emitted(const GpuTriangle& t, const GpuMaterial& m, V3 ng, V3 w, f
 // Solid-angle density NEE gives emitter triangle `i` hit at distance `dist`
 // along `d` from the shading point.
 __device__ float emitter_pdf(unsigned i, V3 d, float dist) {
-    if (!params.tri_pmf || params.tri_pmf[i] <= 0.f) return 0.f;
+    if (!params.tri_pmf || i >= params.n_tri_pmf || params.tri_pmf[i] <= 0.f) return 0.f;
     V3 ng;
     float area = tri_area(params.tris[i], ng);
     float cos_l = fabsf(dot(ng, d));
@@ -862,7 +904,7 @@ extern "C" __global__ void __raygen__path() {
         // `medium_arrival`, non-scattering).
         if (owner >= 0)
             beta = beta * v3(expf(-sigma_t.x * h.t), expf(-sigma_t.y * h.t), expf(-sigma_t.z * h.t));
-        const GpuTriangle& tri = params.tris[h.tri];
+        const GpuTriangle& tri = h.w;
         // The cone's footprint here, across the surface (rt_world.rs
         // `footprint_width`, the grazing stretch floored at cos 0.2), in
         // chart units: the textures' filter width.
@@ -1162,7 +1204,8 @@ extern "C" __global__ void __miss__none() { optixSetPayload_2(0); }
 extern "C" __global__ void __closesthit__tri() {
     const float2 b = optixGetTriangleBarycentrics();
     optixSetPayload_0(__float_as_uint(optixGetRayTmax()));
-    optixSetPayload_1(optixGetInstanceId() + optixGetPrimitiveIndex());
+    optixSetPayload_1(optixGetInstanceId());
+    optixSetPayload_5(optixGetPrimitiveIndex());
     optixSetPayload_2(1);
     optixSetPayload_3(__float_as_uint(b.x));
     optixSetPayload_4(__float_as_uint(b.y));

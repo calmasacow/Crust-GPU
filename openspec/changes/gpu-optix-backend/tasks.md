@@ -23,7 +23,7 @@
 
 - [x] 4.1 openqmc Sobol on the device, keyed by the same `K_*` domains (pinned bitwise
       by `tests/qmc.rs`).
-- [ ] 4.2 Two-level instancing (GAS per prototype, IAS of placements).
+- [x] 4.2 Two-level instancing (GAS per prototype, IAS of placements).
 - [x] 4.3 Lobes beyond the base slab.
   - [x] 4.3a Coat: GGX lobe, passage absorption, darkening, emission through it; the
         CPU's `LobePmf` for lobe choice. Verified by `optix::coat` on

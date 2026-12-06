@@ -789,6 +789,11 @@ impl Bvh {
         &self.instances
     }
 
+    /// The tree's instance placements.
+    pub(crate) fn instance_prims(&self) -> &[InstancePrim] {
+        &self.instances
+    }
+
     /// `(count, sum of bbox diagonals, max diagonal)` over top-level
     /// primitives — feeds [`crate::Scene::primitive_extents`], a diagnostic.
     /// Computed on request, never at commit: every prototype scene is

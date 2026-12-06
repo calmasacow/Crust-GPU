@@ -77,11 +77,13 @@ void render(const CrustOptixScene& s, float* out) {
     OX(optixDeviceContextCreate(nullptr, &copts, &ctx));
     struct CtxGuard { OptixDeviceContext c; ~CtxGuard() { optixDeviceContextDestroy(c); } } cg{ctx};
 
-    // ---- geometry: one GAS per ray-mask run (the host sorts by mask), each
-    // an instance whose OptiX visibility mask is that run's RayMask and whose
-    // instance id is its first triangle, so a hit's index is id + primitive.
+    // ---- geometry: one GAS per triangle run the host lays out (a mask run
+    // of the top level, or of one prototype), shared by every instance that
+    // places it; one IAS over the instances. An instance's OptiX id is its
+    // index: the kernel reads its run, rule and transform from `instances`.
     GpuTriangle* d_tris = s.tris.len ? arena.upload(s.tris.ptr, s.tris.len) : nullptr;
     GpuMaterial* d_mats = arena.upload(s.mats.ptr, s.mats.len);
+    GpuInstance* d_insts = s.instances.len ? arena.upload(s.instances.ptr, s.instances.len) : nullptr;
 
     auto build = [&](const OptixBuildInput& bi, OptixBuildFlags flags) {
         OptixAccelBuildOptions ao = {};
@@ -98,31 +100,36 @@ void render(const CrustOptixScene& s, float* out) {
     };
 
     std::vector<OptixInstance> instances;
+    std::vector<std::pair<uint32_t, OptixTraversableHandle>> gas;  // by run start
     uint32_t flags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
-    for (uint32_t first = 0; first < s.tris.len;) {
-        uint32_t mask = s.tris.ptr[first].mask, end = first;
-        while (end < s.tris.len && s.tris.ptr[end].mask == mask) ++end;
-        // GpuTriangle is 80B; OptiX wants packed float3 positions.
-        std::vector<float> packed(size_t(end - first) * 9);
-        for (uint32_t t = first; t < end; ++t) memcpy(&packed[9 * size_t(t - first)], s.tris.ptr[t].p, 36);
-        CUdeviceptr verts = reinterpret_cast<CUdeviceptr>(arena.upload(packed.data(), packed.size()));
-        OptixBuildInput bi = {};
-        bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-        bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-        bi.triangleArray.vertexStrideInBytes = 12;
-        bi.triangleArray.numVertices = (end - first) * 3;
-        bi.triangleArray.vertexBuffers = &verts;
-        bi.triangleArray.flags = &flags;
-        bi.triangleArray.numSbtRecords = 1;
+    for (uint32_t i = 0; i < s.instances.len; ++i) {
+        const GpuInstance& gi = s.instances.ptr[i];
+        OptixTraversableHandle h = 0;
+        for (auto& g : gas)
+            if (g.first == gi.first) h = g.second;
+        if (!h) {
+            // GpuTriangle is 112B; OptiX wants packed float3 positions.
+            std::vector<float> packed(size_t(gi.count) * 9);
+            for (uint32_t t = 0; t < gi.count; ++t) memcpy(&packed[9 * size_t(t)], s.tris.ptr[gi.first + t].p, 36);
+            CUdeviceptr verts = reinterpret_cast<CUdeviceptr>(arena.upload(packed.data(), packed.size()));
+            OptixBuildInput bi = {};
+            bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+            bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+            bi.triangleArray.vertexStrideInBytes = 12;
+            bi.triangleArray.numVertices = gi.count * 3;
+            bi.triangleArray.vertexBuffers = &verts;
+            bi.triangleArray.flags = &flags;
+            bi.triangleArray.numSbtRecords = 1;
+            h = build(bi, OPTIX_BUILD_FLAG_PREFER_FAST_TRACE);
+            gas.push_back({gi.first, h});
+        }
         OptixInstance inst = {};
-        const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
-        memcpy(inst.transform, identity, sizeof identity);
-        inst.instanceId = first;
-        inst.visibilityMask = mask & 0xff;
+        memcpy(inst.transform, gi.xf, sizeof inst.transform);
+        inst.instanceId = i;
+        inst.visibilityMask = gi.mask & 0xff;
         inst.flags = OPTIX_INSTANCE_FLAG_NONE;
-        inst.traversableHandle = build(bi, OPTIX_BUILD_FLAG_PREFER_FAST_TRACE);
+        inst.traversableHandle = h;
         instances.push_back(inst);
-        first = end;
     }
     // No triangles (a scene of curves alone, or of lights at infinity): a
     // null handle, which optixTrace treats as a miss everywhere.
@@ -140,7 +147,7 @@ void render(const CrustOptixScene& s, float* out) {
     OptixModuleCompileOptions mo = {};
     OptixPipelineCompileOptions po = {};
     po.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-    po.numPayloadValues = 5;
+    po.numPayloadValues = 6;
     po.numAttributeValues = 2;
     po.pipelineLaunchParamsVariableName = "params";
     po.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
@@ -194,6 +201,7 @@ void render(const CrustOptixScene& s, float* out) {
     p.handle = handle;
     p.tris = d_tris;
     p.mats = d_mats;
+    p.instances = d_insts;
     auto opt = [&](auto* src, size_t n) { return n ? arena.upload(src, n) : nullptr; };
     p.emitters = opt(s.emitters.ptr, s.emitters.len);
     p.emitter_cdf = opt(s.emitter_cdf.ptr, s.emitter_cdf.len);
@@ -218,6 +226,7 @@ void render(const CrustOptixScene& s, float* out) {
     p.bsdl = opt(s.bsdl.ptr, s.bsdl.len);
     p.n_emitters = s.emitters.len;
     p.n_distant = s.distant.len;
+    p.n_tri_pmf = s.tri_pmf.len;
     p.p_emitters = s.p_emitters;
     p.p_infinite = s.p_infinite;
     p.env_w = s.env_w;

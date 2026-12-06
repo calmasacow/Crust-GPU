@@ -105,7 +105,7 @@ pub(crate) fn commit_options() -> crust_rt::CommitOptions {
 pub use environment::EnvironmentMap;
 pub use error::Error;
 pub use filter::{FilterSampler, PixelFilter};
-pub use glam::{Mat3A, Mat4, Vec3A};
+pub use glam::{Affine3A, Mat3A, Mat4, Vec3A};
 pub use guiding::{GuidingConfig, GuidingField, SampleData};
 pub use hittable::{FaceHit, HitPart, HitRecord};
 pub use light::{

@@ -1723,6 +1723,24 @@ impl World {
         self.scene.visit_with_normals(ids, mask, f, normal);
     }
 
+    /// The world as a two-level hierarchy ([`crust_rt::Scene::walk_instances`]):
+    /// what a host that instances natively builds from.
+    #[allow(clippy::type_complexity)]
+    pub fn walk_instances(
+        &self,
+        mask: crust_rt::RayMask,
+        top: impl FnMut(u32, crust_rt::Piece),
+        top_normal: impl FnMut(Option<[Vec3A; 3]>, crust_rt::RayMask, u32),
+        prototype: impl FnMut(
+            usize,
+            &mut dyn FnMut(&mut dyn FnMut(u32, crust_rt::Piece), &mut crust_rt::NormalVisitor<'_>),
+        ),
+        place: impl FnMut(usize, Affine3A, crust_rt::RayMask, (u32, Option<u32>)),
+    ) {
+        self.scene
+            .walk_instances(mask, top, top_normal, prototype, place);
+    }
+
     /// The UV chart's corners of triangle `prim_id` of geometry `geom_id`, in
     /// the kernel's vertex order (what [`World::visit_with_normals`] hands
     /// out, a mirrored placement's swap undone), so the kernel's barycentrics

@@ -12,6 +12,7 @@ pub mod optix;
 mod scene;
 
 pub use scene::{
-    ENV_H, ENV_W, FlatLights, FlatMtlx, FlatScene, GpuDistant, GpuMaterial, GpuMtlx, GpuTriangle,
-    MAT_EMITTER_ONLY, MAT_ONE_SIDED, MAT_THIN_WALLED, MAT_TRANSPARENT, MX_MAX_SLOTS, Unsupported,
+    ENV_H, ENV_W, FlatLights, FlatMtlx, FlatScene, GpuDistant, GpuInstance, GpuMaterial, GpuMtlx,
+    GpuTriangle, MAT_EMITTER_ONLY, MAT_ONE_SIDED, MAT_THIN_WALLED, MAT_TRANSPARENT, MX_MAX_SLOTS,
+    NO_ID, Unsupported,
 };

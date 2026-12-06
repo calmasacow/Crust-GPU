@@ -22,6 +22,34 @@ pub struct GpuTriangle {
     pub _pad: f32,
 }
 
+/// One OptiX instance (`device/shared.h`): triangles `[first, first + count)`
+/// placed by `xf`, a hit on them naming its material by the placement's
+/// rule — `id_offset + triangle.material` when `id_offset` is not
+/// [`NO_ID`], else `geom_id` when that is not, else the triangle's own
+/// (`crust_rt::InstanceHitId`'s three cases). The top level's own
+/// triangles are instances too, `identity`, one per ray-mask run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GpuInstance {
+    /// Local-to-world, row-major 3×4 (OptiX's `OptixInstance::transform`).
+    pub xf: [[f32; 4]; 3],
+    pub first: u32,
+    pub count: u32,
+    /// The OptiX visibility mask: the run's `RayMask` and the placement's.
+    pub mask: u32,
+    pub geom_id: u32,
+    pub id_offset: u32,
+    /// Non-zero: `xf` is the identity, the triangles already world-space.
+    pub identity: u32,
+    /// Turns a prototype triangle's local `uv_density` into world units:
+    /// `1 / cbrt|det|` of `xf` (hydra's `placement_scale`), 1 at the top.
+    pub uv_scale: f32,
+    pub _pad: u32,
+}
+
+/// "None" in [`GpuInstance::geom_id`] / [`GpuInstance::id_offset`].
+pub const NO_ID: u32 = u32::MAX;
+
 /// Emits only toward the outward (winding) side.
 pub const MAT_ONE_SIDED: u32 = 1;
 /// A bounce ray passes through after collecting its emission
@@ -295,7 +323,14 @@ pub struct FlatLights {
 
 #[derive(Debug, Default)]
 pub struct FlatScene {
+    /// The top level's own triangles in world space, then each instanced
+    /// prototype's once in its own space (its `material` the inner id the
+    /// placement's rule resolves). Only the top level's are emitters.
     pub triangles: Vec<GpuTriangle>,
+    /// How many of [`FlatScene::triangles`] are the top level's (world space).
+    pub top_triangles: usize,
+    /// What the device traces: every run of [`FlatScene::triangles`] placed.
+    pub instances: Vec<GpuInstance>,
     pub textures: FlatTextures,
     pub mtlx: FlatMtlx,
     /// Indexed by `geom_id`.
@@ -320,10 +355,9 @@ fn luminance(c: [f32; 3]) -> f32 {
 }
 
 impl FlatScene {
-    // ponytail: triangle soup in world space, instances baked at their first
-    // placement (what `World::visit` hands out). Fine for single-level
-    // scenes; upgrade to indexed meshes + an instance table (GAS per
-    // prototype, IAS of placements) when Moana / ALab target the GPU.
+    // ponytail: triangle soup (no index buffers), and one instance level:
+    // nested instances are baked into their top-level prototype. Go
+    // multi-level (OptiX's IAS-of-IAS) when a nested scene outgrows memory.
     pub fn from_scene(scene: &Scene) -> Self {
         Self::from_view(&scene.camera, &scene.world, &scene.lights)
     }
@@ -445,62 +479,207 @@ impl FlatScene {
             }
         }
 
-        // Both callbacks see the triangle: the piece first, its normals next.
-        let tri = std::cell::Cell::new(None::<(u32, [[f32; 3]; 3])>);
-        let last_bounds = std::cell::Cell::new(false);
-        let tessellated = std::cell::RefCell::new(0usize);
-        let triangles = &mut out.triangles;
-        let non_triangles = &mut out.unsupported.non_triangles;
-        world.visit_with_normals(
-            ids,
-            crust_core::rt::RayMask::ALL,
-            |geom, piece| match piece {
-                crust_core::rt::Piece::Triangle(v) => tri.set(Some((geom, v.map(Into::into)))),
-                // Every analytic piece reports its bounds; only curves
-                // (which `visit_with_normals` cannot tessellate) stay so.
-                crust_core::rt::Piece::Bounds(_) => {
-                    *non_triangles += 1;
-                    last_bounds.set(true);
-                }
-            },
-            |normals, mask, prim| {
-                if last_bounds.replace(false) {
-                    *tessellated.borrow_mut() += 1;
-                }
-                let (geom, p) = tri.take().expect("a normal call follows its triangle");
-                let [a, b, c] = p.map(Vec3A::from);
-                let face = (b - a).cross(c - a).normalize_or_zero();
-                let n = normals.map_or([face; 3], |n| n.map(|n| n.normalize_or(face)));
-                let mask = mask.0 & 0xff;
-                if mask != 0 {
-                    let (uv, uv_density) = if prim == u32::MAX {
-                        ([[0.0; 2]; 3], 0.0)
-                    } else {
-                        let uv = world.uv_corners(geom, prim).unwrap_or_default();
-                        (uv, world.uv_density(geom, prim))
-                    };
-                    triangles.push(GpuTriangle {
-                        p,
-                        n: n.map(Into::into),
-                        material: geom,
-                        mask,
-                        uv,
-                        uv_density,
-                        _pad: 0.0,
-                    });
-                }
-            },
-        );
-        out.unsupported.non_triangles -= tessellated.into_inner();
-        // One GAS per mask, each a contiguous run (`device/shim.cpp`).
-        out.triangles.sort_by_key(|t| t.mask);
-
+        out.add_geometry(world);
         out.camera = camera_basis(camera);
         out.unsupported.camera = camera.is_orthographic() || camera.has_depth_of_field();
         out.unsupported.cutouts = world.has_cutouts();
         out.unsupported.motion = world.has_motion();
         out.build_lights(lights);
         out
+    }
+
+    /// The world's triangles and instances: the top level's own in world
+    /// space, each prototype once in its own, every placement an instance
+    /// of its prototype's mask runs. A placement that resolves to an
+    /// emitting material is baked into the top level instead, so its
+    /// triangles stay light-list entries (NEE samples top-level triangles).
+    /// The world's triangles and instances. The top level's own triangles
+    /// come first, in world space, sorted by mask; then each prototype once,
+    /// in its own space, its `material` the inner id a placement's rule
+    /// resolves. A placement that resolves to an emitting material is baked
+    /// into the top level instead, so emitters stay top-level triangles NEE
+    /// can index (`build_lights` reads only those).
+    fn add_geometry(&mut self, world: &World) {
+        use crust_core::Affine3A;
+        use crust_core::rt::{Piece, RayMask};
+        use std::cell::{Cell, RefCell};
+        /// A triangle as walked: positions, normals (`None`: flat), mask,
+        /// id, prim id.
+        type Raw = ([Vec3A; 3], Option<[Vec3A; 3]>, u32, u32, u32);
+
+        // Both callbacks see a triangle: the piece first, its normals next.
+        // An analytic piece reports its bounds, then its tessellation: only
+        // curves stay bounds alone.
+        let pending = Cell::new(None::<(u32, [Vec3A; 3])>);
+        let last_bounds = Cell::new(false);
+        let non_triangles = Cell::new(0usize);
+        let on_piece = |id: u32, piece: Piece| match piece {
+            Piece::Triangle(v) => pending.set(Some((id, v))),
+            Piece::Bounds(_) => {
+                non_triangles.set(non_triangles.get() + 1);
+                last_bounds.set(true);
+            }
+        };
+        let take = |n: Option<[Vec3A; 3]>, mask: RayMask, prim: u32| -> Raw {
+            if last_bounds.replace(false) {
+                non_triangles.set(non_triangles.get() - 1);
+            }
+            let (id, p) = pending.take().expect("a normal call follows its triangle");
+            (p, n, mask.0 & 0xff, id, prim)
+        };
+        let top = RefCell::new(Vec::<Raw>::new());
+        let mut protos: Vec<Vec<Raw>> = Vec::new();
+        /// A placement: prototype key, local-to-world, mask, hit-id rule.
+        type Place = (usize, Affine3A, u32, (u32, Option<u32>));
+        let mut places: Vec<Place> = Vec::new();
+        world.walk_instances(
+            RayMask::ALL,
+            on_piece,
+            |n, m, p| top.borrow_mut().push(take(n, m, p)),
+            |_, visit| {
+                let tris = RefCell::new(Vec::new());
+                visit(&mut |i, p| on_piece(i, p), &mut |n, m, p| {
+                    tris.borrow_mut().push(take(n, m, p))
+                });
+                protos.push(tris.into_inner());
+            },
+            |k, l2w, mask, rule| places.push((k, l2w, mask.0 & 0xff, rule)),
+        );
+        self.unsupported.non_triangles += non_triangles.get();
+
+        let resolve = |rule: (u32, Option<u32>), inner: u32| match rule {
+            (_, Some(offset)) => offset + inner,
+            (geom, None) => geom,
+        };
+        // Triangle `r` placed by `xf`, named `id` (its chart read under it).
+        let gpu = |(p, n, mask, _, prim): Raw, id: u32, xf: &Affine3A| {
+            let p = p.map(|v| xf.transform_point3a(v));
+            let [a, b, c] = p;
+            let face = (b - a).cross(c - a).normalize_or_zero();
+            let nm = xf.matrix3.inverse().transpose();
+            let n = n.map_or([face; 3], |n| n.map(|v| (nm * v).normalize_or(face)));
+            let (uv, uv_density) = if prim == u32::MAX {
+                ([[0.0; 2]; 3], 0.0)
+            } else {
+                let uv = world.uv_corners(id, prim).unwrap_or_default();
+                (uv, world.uv_density(id, prim))
+            };
+            GpuTriangle {
+                p: p.map(Into::into),
+                n: n.map(Into::into),
+                material: id,
+                mask,
+                uv,
+                uv_density,
+                _pad: 0.0,
+            }
+        };
+        // `cbrt|det|`, hydra's `placement_scale`: what a chart's density is
+        // divided by, per placement.
+        let scale = |xf: &Affine3A| {
+            let d = xf.matrix3.determinant().abs();
+            if d > 0.0 { d.cbrt() } else { 1.0 }
+        };
+        let emits = |id: u32| {
+            self.materials
+                .get(id as usize)
+                .is_some_and(|m| luminance(m.emission) > 0.0)
+        };
+
+        let mut tris: Vec<GpuTriangle> = top
+            .into_inner()
+            .into_iter()
+            .filter(|r| r.2 != 0)
+            .map(|r| gpu(r, r.3, &Affine3A::IDENTITY))
+            .collect();
+        let mut kept = Vec::new();
+        for &(k, xf, mask, rule) in &places {
+            if protos[k].iter().any(|r| emits(resolve(rule, r.3))) {
+                for r in protos[k].iter().filter(|r| r.2 & mask != 0) {
+                    let mut t = gpu(*r, resolve(rule, r.3), &xf);
+                    t.mask &= mask;
+                    tris.push(t);
+                }
+            } else {
+                kept.push((k, xf, mask, rule));
+            }
+        }
+        tris.sort_by_key(|t| t.mask);
+        self.top_triangles = tris.len();
+
+        let row = |xf: &Affine3A, i: usize| {
+            let m = xf.matrix3;
+            [m.x_axis[i], m.y_axis[i], m.z_axis[i], xf.translation[i]]
+        };
+        // Instances of `[start, tris.len())`'s mask runs.
+        let runs = |tris: &[GpuTriangle], start: usize| {
+            let mut out = Vec::new();
+            let mut at = start;
+            while at < tris.len() {
+                let end = at
+                    + tris[at..]
+                        .iter()
+                        .take_while(|t| t.mask == tris[at].mask)
+                        .count();
+                out.push((at as u32, (end - at) as u32, tris[at].mask));
+                at = end;
+            }
+            out
+        };
+        let top_runs = runs(&tris, 0);
+        for (first, count, mask) in top_runs {
+            self.instances.push(GpuInstance {
+                xf: [0, 1, 2].map(|i| row(&Affine3A::IDENTITY, i)),
+                first,
+                count,
+                mask,
+                geom_id: NO_ID,
+                id_offset: NO_ID,
+                identity: 1,
+                uv_scale: 1.0,
+                _pad: 0,
+            });
+        }
+        // Each prototype a placement keeps, once: its triangles' charts read
+        // under its first placement's ids, scaled per placement after.
+        /// A laid-out prototype: its `(first, count, mask)` runs, and the
+        /// scale of the placement its charts were read under.
+        type Laid = (Vec<(u32, u32, u32)>, f32);
+        let mut laid: Vec<Option<Laid>> = vec![None; protos.len()];
+        for (k, xf, mask, rule) in kept {
+            let (proto_runs, s0) = laid[k].get_or_insert_with(|| {
+                let start = tris.len();
+                let mut local: Vec<GpuTriangle> = protos[k]
+                    .iter()
+                    .filter(|r| r.2 != 0)
+                    .map(|r| {
+                        let mut t = gpu(*r, resolve(rule, r.3), &Affine3A::IDENTITY);
+                        t.material = r.3;
+                        t
+                    })
+                    .collect();
+                local.sort_by_key(|t| t.mask);
+                tris.extend(local);
+                (runs(&tris, start), scale(&xf))
+            });
+            for &(first, count, run_mask) in proto_runs.iter() {
+                if run_mask & mask == 0 {
+                    continue;
+                }
+                self.instances.push(GpuInstance {
+                    xf: [0, 1, 2].map(|i| row(&xf, i)),
+                    first,
+                    count,
+                    mask: run_mask & mask,
+                    geom_id: rule.0,
+                    id_offset: rule.1.unwrap_or(NO_ID),
+                    identity: 0,
+                    uv_scale: *s0 / scale(&xf),
+                    _pad: 0,
+                });
+            }
+        }
+        self.triangles = tris;
     }
 
     /// A MaterialX material's program and closure tree onto material `id`,
@@ -647,9 +826,9 @@ impl FlatScene {
     fn build_lights(&mut self, lights: &LightList) {
         let l = &mut self.lights;
         // Emitters by power: luminance × area × (π or 2π).
-        l.tri_pmf = vec![0.0; self.triangles.len()];
+        l.tri_pmf = vec![0.0; self.top_triangles];
         let mut powers = Vec::new();
-        for (i, t) in self.triangles.iter().enumerate() {
+        for (i, t) in self.triangles[..self.top_triangles].iter().enumerate() {
             let m = &self.materials[t.material as usize];
             let [a, b, c] = t.p.map(Vec3A::from);
             let area = 0.5 * (b - a).cross(c - a).length();

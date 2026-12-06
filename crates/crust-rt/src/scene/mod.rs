@@ -244,7 +244,11 @@ pub struct RayHit {
 
 /// What [`Scene::visit_with_normals`] calls after each triangle: its
 /// per-vertex shading normals (`None` without), ray mask and `prim_id`.
-pub(crate) type NormalVisitor<'a> = dyn FnMut(Option<[Vec3A; 3]>, RayMask, u32) + 'a;
+pub type NormalVisitor<'a> = dyn FnMut(Option<[Vec3A; 3]>, RayMask, u32) + 'a;
+
+/// What a prototype's own pieces are visited with: every mask, since the
+/// placement's mask is the one a ray tests.
+const MASK_ALL_INNER: RayMask = RayMask::ALL;
 
 /// A piece of attached geometry, as [`Scene::visit`] hands it out.
 #[derive(Clone, Copy, Debug)]
@@ -1255,6 +1259,72 @@ impl Scene {
         for part in crate::bvh::VisitPart::ALL {
             for tree in self.trees() {
                 tree.visit(ids.clone(), mask, None, &mut f, part, Some(&mut normal));
+            }
+        }
+    }
+
+    /// The scene as a two-level hierarchy, for a host that instances
+    /// natively (a GPU's acceleration structures): the top level's own
+    /// pieces through `top` (as [`Scene::visit_with_normals`] hands them out,
+    /// in world space, its instances left out), then each distinct inner
+    /// scene once through `prototype` — its key and its pieces in *its own*
+    /// space, nested instances baked in — then every top-level placement
+    /// through `place`.
+    ///
+    /// A placement is `(prototype key, local-to-world at shutter open,
+    /// ray mask, hit id rule)`: a hit inside reports `rule.0` when `rule.1`
+    /// is `None`, else `rule.1 + the inner id` — [`InstanceHitId`]'s two
+    /// cases, as a hit through it would report. A prototype's pieces are
+    /// named by their inner ids. Keys are stable within one call.
+    #[allow(clippy::type_complexity)]
+    pub fn walk_instances(
+        &self,
+        mask: RayMask,
+        mut top: impl FnMut(u32, Piece),
+        mut top_normal: impl FnMut(Option<[Vec3A; 3]>, RayMask, u32),
+        mut prototype: impl FnMut(
+            usize,
+            &mut dyn FnMut(&mut dyn FnMut(u32, Piece), &mut NormalVisitor<'_>),
+        ),
+        mut place: impl FnMut(usize, Affine3A, RayMask, (u32, Option<u32>)),
+    ) {
+        // The top level, less its instances.
+        for part in crate::bvh::VisitPart::ALL {
+            if part == crate::bvh::VisitPart::Instances {
+                continue;
+            }
+            for tree in self.trees() {
+                tree.visit(
+                    0..u32::MAX,
+                    mask,
+                    None,
+                    &mut top,
+                    part,
+                    Some(&mut top_normal),
+                );
+            }
+        }
+        let mut keys = std::collections::HashMap::<*const Scene, usize>::new();
+        for tree in self.trees() {
+            for inst in tree.instance_prims() {
+                if !mask.sees(inst.mask) {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(&inst.scene);
+                let next = keys.len();
+                let key = *keys.entry(ptr).or_insert_with(|| {
+                    let inner = &inst.scene;
+                    prototype(next, &mut |f, g| {
+                        inner.visit_inner(MASK_ALL_INNER, &Affine3A::IDENTITY, f, Some(g));
+                    });
+                    next
+                });
+                let rule = if inst.id_offset == crate::prim::NO_ID_OFFSET {
+                    (inst.geom_id, None)
+                } else {
+                    (inst.geom_id, Some(inst.id_offset))
+                };
+                place(key, inst.l2w_at_open(), inst.mask, rule);
             }
         }
     }

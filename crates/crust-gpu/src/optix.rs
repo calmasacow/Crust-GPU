@@ -2,7 +2,8 @@
 //! (`device/shim.cpp`) and returns the mean of `spp` samples per pixel.
 use crate::FlatScene;
 use crate::scene::{
-    ENV_H, ENV_W, GpuDistant, GpuLevel, GpuMaterial, GpuTexInput, GpuTexture, GpuTile, GpuTriangle,
+    ENV_H, ENV_W, GpuDistant, GpuInstance, GpuLevel, GpuMaterial, GpuTexInput, GpuTexture, GpuTile,
+    GpuTriangle,
 };
 use crust_core::{Buffer, Vec3A};
 use std::ffi::c_char;
@@ -32,6 +33,7 @@ fn slice<T>(v: &[T], what: &str) -> Result<Slice<T>, String> {
 struct CScene {
     tris: Slice<GpuTriangle>,
     mats: Slice<GpuMaterial>,
+    instances: Slice<GpuInstance>,
     emitters: Slice<u32>,
     emitter_cdf: Slice<f32>,
     tri_pmf: Slice<f32>,
@@ -314,6 +316,7 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
     let scene = CScene {
         tris: slice(&flat.triangles, "triangles")?,
         mats: slice(&flat.materials, "materials")?,
+        instances: slice(&flat.instances, "instances")?,
         emitters: slice(&l.emitters, "emitters")?,
         emitter_cdf: slice(&l.emitter_cdf, "emitters")?,
         tri_pmf: slice(&l.tri_pmf, "triangles")?,
@@ -385,10 +388,10 @@ mod tests {
     #[test]
     fn scene_layout_matches_c() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(offset_of!(super::CScene, cam), 384);
-        assert_eq!(offset_of!(super::CScene, width), 432);
-        assert_eq!(offset_of!(super::CScene, clamp), 452);
-        assert_eq!(offset_of!(super::CScene, module), 464);
-        assert_eq!(size_of::<super::CScene>(), 480);
+        assert_eq!(offset_of!(super::CScene, cam), 400);
+        assert_eq!(offset_of!(super::CScene, width), 448);
+        assert_eq!(offset_of!(super::CScene, clamp), 468);
+        assert_eq!(offset_of!(super::CScene, module), 480);
+        assert_eq!(size_of::<super::CScene>(), 496);
     }
 }

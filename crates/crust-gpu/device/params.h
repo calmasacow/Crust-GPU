@@ -8,6 +8,7 @@ struct Params {
     OptixTraversableHandle handle;
     const GpuTriangle* tris;
     const GpuMaterial* mats;
+    const GpuInstance* instances;
     const uint32_t* emitters;
     const float* emitter_cdf;
     const float* tri_pmf;
@@ -29,7 +30,7 @@ struct Params {
     const MxNode* mx_nodes;
     const MxEmission* mx_emission;
     const float* bsdl;
-    uint32_t n_emitters, n_distant;
+    uint32_t n_emitters, n_distant, n_tri_pmf;
     float p_emitters, p_infinite;
     unsigned env_w, env_h;
     float cam[4][3];

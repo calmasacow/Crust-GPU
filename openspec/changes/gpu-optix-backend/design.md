@@ -29,16 +29,26 @@ FFI struct's offsets. A slice is a struct on both sides (`{ptr, len}`), so both 
 alike — the first version declared it as two loose fields in C and the two sides
 disagreed by 8 bytes.
 
-**Triangle soup, masks as instances.** Every placement of every instance is baked to
-world space (`visit_with_normals` recurses through nested instances), and each piece is
-named by the `geom_id` a hit on it reports — inside a prototype that forwards inner ids
-under an offset, the part's own, so a multi-material prototype keeps its materials.
-(`visit` names the instance instead, which is what a host that measures geometry
-wants; the first version used it and shaded every part of nested_instancing.usda's
-two-material bud with one material.) Triangles are sorted by ray mask; each run is a GAS
-under one IAS instance whose OptiX visibility mask is the run's `RayMask` and whose
-instance id is its first triangle, so a hit's triangle index is `instanceId +
-primitiveIndex` and camera/shadow/indirect visibility needs no any-hit program.
+**Two-level instancing, masks as instances.** `crust_rt::Scene::walk_instances` hands
+the scene out as OptiX wants it: the top level's own pieces in world space, each distinct
+inner scene once in its own space (nested instances baked into it), then every top-level
+placement — prototype key, transform at shutter open, ray mask, hit-id rule. `FlatScene`
+stores the top level's triangles first, then each prototype's once; every mask run of
+either is a GAS, and each `GpuInstance` places one run under the IAS with OptiX's
+visibility mask set to the run's mask ANDed with the placement's. A hit reports
+`(instanceId, primitiveIndex)`; the kernel's `trace` reads the instance and resolves the
+material by `InstanceHitId`'s rule (`id_offset + inner`, else `geom_id`, else the
+triangle's own), so a multi-material prototype keeps its materials as the flattened
+version did, and transforms the triangle into world space (normals by the signed
+cofactor). Prototype charts are read under the first placement's ids; per placement
+only `uv_density` changes, by `uv_scale` (the inverse ratio of `cbrt|det|`).
+Emitters stay world-space: a placement that resolves to any emitting material is baked
+into the top level instead, so the light tables (`emitters`, `tri_pmf`) index only
+top-level triangles and NEE never needs an instance transform. nested_instancing stores
+80,668 triangles for the 354,904 it places (`instances_reassemble_the_flattened_world`
+pins placed ≡ flattened, triangle and material, on cornellbox, instancing and
+nested_instancing). Nested levels are baked into their top-level prototype: one IAS
+level, not OptiX's IAS-of-IAS.
 
 **Analytic shapes tessellated.** Spheres (128 × 64), disks and tubes arrive as triangles
 with exact outward normals from `visit_with_normals`; the sphere's area is within 0.1%.
@@ -135,11 +145,10 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
   scattering transmission interior keeps only its absorption, and
   anisotropy is ignored (isotropic GGX at the authored roughness);
   `base_color` textures, Ptex and normal maps are not read.
-- Geometry: instances flattened — every placement's triangles copied, so memory grows
-  with the instance count where the CPU's grows with the prototypes (nested_instancing:
-  355k flattened triangles from 46 primitives). A GAS per prototype under the IAS, with
-  instance transforms, is the fix, and the one Moana or ALab needs. No motion blur, no
-  curves, no cutouts, no displacement beyond what import bakes.
+- Geometry: one instance level — a nested prototype is baked into its top-level one, so
+  a deeply nested scene stores more than the CPU does (IAS-of-IAS is the fix). Emitting
+  placements are baked to world space (an instanced light field costs its full count).
+  No motion blur, no curves, no cutouts, no displacement beyond what import bakes.
 - Every `--device optix` run pays ~330 MiB of host RSS for the CUDA context and the
   driver's OptiX module, whatever the scene.
 - Lights: shaping and light textures ignored (uniform emission); light linking ignored;

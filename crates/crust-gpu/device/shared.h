@@ -65,6 +65,17 @@ struct GpuTexInput {
     uint32_t _pad[2];
 };
 
+// One OptiX instance: triangles [first, first + count) placed by `xf`
+// (row-major 3x4). A hit names material `id_offset + tri.material` when
+// `id_offset` is not ~0, else `geom_id` when that is not, else the
+// triangle's own. `identity`: world-space triangles, nothing to transform.
+struct GpuInstance {
+    float xf[3][4];
+    uint32_t first, count, mask, geom_id, id_offset, identity;
+    float uv_scale;  // multiplies a prototype triangle's uv_density
+    uint32_t _pad;
+};
+
 struct GpuDistant {
     float dir[3];  // toward the light
     float cos_max;
@@ -90,6 +101,7 @@ struct GpuMtlx {
 struct CrustOptixScene {
     SLICE(GpuTriangle, tris);
     SLICE(GpuMaterial, mats);
+    SLICE(GpuInstance, instances);
     SLICE(uint32_t, emitters);
     SLICE(float, emitter_cdf);
     SLICE(float, tri_pmf);
@@ -125,6 +137,7 @@ struct CrustOptixScene {
 static_assert(sizeof(GpuTriangle) == 112, "GpuTriangle layout");
 static_assert(sizeof(GpuMaterial) == 176, "GpuMaterial layout");
 static_assert(sizeof(GpuDistant) == 32, "GpuDistant layout");
+static_assert(sizeof(GpuInstance) == 80, "GpuInstance layout");
 static_assert(sizeof(GpuTexture) == 64, "GpuTexture layout");
 static_assert(sizeof(GpuTexInput) == 80, "GpuTexInput layout");
 static_assert(sizeof(MxVal) == 20, "MxVal layout");
@@ -133,5 +146,5 @@ static_assert(sizeof(MxImm) == 64, "MxImm layout");
 static_assert(sizeof(MxNode) == 84, "MxNode layout");
 static_assert(sizeof(MxEmission) == 20, "MxEmission layout");
 static_assert(sizeof(GpuMtlx) == 48, "GpuMtlx layout");
-static_assert(sizeof(CrustOptixScene) == 480, "CrustOptixScene layout: see optix.rs");
+static_assert(sizeof(CrustOptixScene) == 496, "CrustOptixScene layout: see optix.rs");
 #endif
