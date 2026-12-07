@@ -306,11 +306,13 @@ pub struct FlatLights {
     /// one that emits nothing. What a bounce hit's MIS weight reads.
     pub tri_pmf: Vec<f32>,
     /// Every dome summed into one lat-long RGB map (`environment.rs`
-    /// convention), `ENV_W × ENV_H`; empty when there is none.
+    /// convention), `env_w × env_h`; empty when there is none.
     pub env: Vec<[f32; 3]>,
+    pub env_w: usize,
+    pub env_h: usize,
     /// Row-major piecewise-constant sampling tables over `env`: marginal CDF
-    /// over rows (`ENV_H + 1`), conditional CDF per row (`ENV_H × (ENV_W+1)`),
-    /// and each texel's density in (u, v) (`ENV_W × ENV_H`).
+    /// over rows (`env_h + 1`), conditional CDF per row (`env_h × (env_w+1)`),
+    /// and each texel's density in (u, v) (`env_w × env_h`).
     pub env_marginal: Vec<f32>,
     pub env_conditional: Vec<f32>,
     pub env_pdf_uv: Vec<f32>,
@@ -345,6 +347,7 @@ pub struct FlatScene {
 // ponytail: the dome is resampled at a fixed size, nearest-texel, so a map
 // finer than this loses detail. Upload the dome's own texels (and one table
 // per dome) when large HDRIs target the GPU.
+/// The dome grid when no dome brings a map of its own (constant domes).
 pub const ENV_W: usize = 1024;
 pub const ENV_H: usize = 512;
 
@@ -874,9 +877,21 @@ impl FlatScene {
             }
         }
         if !domes.is_empty() {
-            l.env = (0..ENV_W * ENV_H)
+            // The grid of the largest map, so a single unrotated dome lands
+            // texel for texel on the CPU's (both read it nearest-texel);
+            // constant domes alone take ENV_W × ENV_H.
+            let (w, h) = domes
+                .iter()
+                .filter_map(|d| match d {
+                    LightKind::Dome(d) => d.map().map(|m| (m.width(), m.height())),
+                    _ => None,
+                })
+                .max_by_key(|&(w, h)| w * h)
+                .unwrap_or((ENV_W, ENV_H));
+            (l.env_w, l.env_h) = (w, h);
+            l.env = (0..w * h)
                 .map(|i| {
-                    let d = texel_direction(i % ENV_W, i / ENV_W);
+                    let d = texel_direction(i % w, i / w, w, h);
                     domes
                         .iter()
                         .filter_map(|l| l.escaped(Vec3A::ZERO, d))
@@ -929,23 +944,24 @@ impl FlatLights {
     /// Piecewise-constant 2D tables: texel weight `luminance × sin θ`. A
     /// black map keeps empty tables, and the device never samples it.
     fn build_env_tables(&mut self) {
+        let (w, h) = (self.env_w, self.env_h);
         let weight = |x: usize, y: usize| {
-            let sin = ((y as f32 + 0.5) / ENV_H as f32 * PI).sin();
-            luminance(self.env[y * ENV_W + x]).max(0.0) * sin
+            let sin = ((y as f32 + 0.5) / h as f32 * PI).sin();
+            luminance(self.env[y * w + x]).max(0.0) * sin
         };
-        let mut conditional = Vec::with_capacity(ENV_H * (ENV_W + 1));
-        let mut rows = Vec::with_capacity(ENV_H);
-        for y in 0..ENV_H {
-            let row: f32 = (0..ENV_W).map(|x| weight(x, y)).sum();
+        let mut conditional = Vec::with_capacity(h * (w + 1));
+        let mut rows = Vec::with_capacity(h);
+        for y in 0..h {
+            let row: f32 = (0..w).map(|x| weight(x, y)).sum();
             rows.push(row);
             let mut acc = 0.0;
             conditional.push(0.0);
-            for x in 0..ENV_W {
+            for x in 0..w {
                 acc += weight(x, y);
                 conditional.push(if row > 0.0 {
                     acc / row
                 } else {
-                    (x + 1) as f32 / ENV_W as f32
+                    (x + 1) as f32 / w as f32
                 });
             }
             *conditional.last_mut().unwrap() = 1.0;
@@ -961,9 +977,9 @@ impl FlatLights {
             marginal.push(acc);
         }
         *marginal.last_mut().unwrap() = 1.0;
-        let texels = (ENV_W * ENV_H) as f32;
-        self.env_pdf_uv = (0..ENV_W * ENV_H)
-            .map(|i| weight(i % ENV_W, i / ENV_W) / total * texels)
+        let texels = (w * h) as f32;
+        self.env_pdf_uv = (0..w * h)
+            .map(|i| weight(i % w, i / w) / total * texels)
             .collect();
         self.env_marginal = marginal;
         self.env_conditional = conditional;
@@ -994,9 +1010,9 @@ fn dispersive_iors(n_d: f32, abbe: f32, scale: f32) -> [f32; 3] {
 
 /// The centre of lat-long texel `(x, y)`: the inverse of
 /// `EnvironmentMap::direction_to_uv`.
-fn texel_direction(x: usize, y: usize) -> Vec3A {
-    let u = (x as f32 + 0.5) / ENV_W as f32;
-    let v = (y as f32 + 0.5) / ENV_H as f32;
+fn texel_direction(x: usize, y: usize, w: usize, h: usize) -> Vec3A {
+    let u = (x as f32 + 0.5) / w as f32;
+    let v = (y as f32 + 0.5) / h as f32;
     let (theta, phi) = (v * PI, (0.5 - u) * TAU);
     Vec3A::new(
         theta.sin() * phi.sin(),

@@ -46,8 +46,8 @@ fn flattens_cornellbox() {
     assert_eq!(flat.material_bytes().len(), flat.materials.len() * 176);
     // The dome: a map, its tables, and nothing else lit.
     let l = &flat.lights;
-    assert_eq!(l.env.len(), crust_gpu::ENV_W * crust_gpu::ENV_H);
-    assert_eq!(l.env_marginal.len(), crust_gpu::ENV_H + 1);
+    assert_eq!(l.env.len(), l.env_w * l.env_h);
+    assert_eq!(l.env_marginal.len(), l.env_h + 1);
     assert!(l.emitters.is_empty() && l.p_emitters == 0.0 && l.p_infinite == 1.0);
 }
 
@@ -57,7 +57,7 @@ fn env_pdf_is_normalised() {
     use std::f32::consts::PI;
     let scene = Scene::from_usd(&sample("domelight.usda")).expect("domelight");
     let l = crust_gpu::FlatScene::from_scene(&scene).lights;
-    let (w, h) = (crust_gpu::ENV_W, crust_gpu::ENV_H);
+    let (w, h) = (l.env_w, l.env_h);
     let mut integral = 0.0f64;
     for y in 0..h {
         let theta = (y as f32 + 0.5) / h as f32 * PI;

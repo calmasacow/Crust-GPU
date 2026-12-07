@@ -152,7 +152,9 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
 - Every `--device optix` run pays ~330 MiB of host RSS for the CUDA context and the
   driver's OptiX module, whatever the scene.
 - Lights: shaping and light textures ignored (uniform emission); light linking ignored;
-  the dome resampled at a fixed resolution, nearest texel.
+  the dome is resampled onto the largest dome map's own grid (texel for texel with
+  the CPU for one unrotated map; several or rotated domes are resampled
+  nearest-texel), and a constant dome alone takes 1024 × 512.
 - Subsurface walks diverge: one thread walks hundreds of steps while its warp
   waits. materialx_subsurface renders in 1.38 s on the GPU against 0.76 s on
   the CPU at 1024 spp. A wavefront split (walks queued and run as their own

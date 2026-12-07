@@ -2,8 +2,7 @@
 //! (`device/shim.cpp`) and returns the mean of `spp` samples per pixel.
 use crate::FlatScene;
 use crate::scene::{
-    ENV_H, ENV_W, GpuDistant, GpuInstance, GpuLevel, GpuMaterial, GpuTexInput, GpuTexture, GpuTile,
-    GpuTriangle,
+    GpuDistant, GpuInstance, GpuLevel, GpuMaterial, GpuTexInput, GpuTexture, GpuTile, GpuTriangle,
 };
 use crust_core::{Buffer, Vec3A};
 use std::ffi::c_char;
@@ -340,8 +339,8 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
         bsdl: slice(&bsdl, "BSDL tables")?,
         p_emitters: l.p_emitters,
         p_infinite: l.p_infinite,
-        env_w: ENV_W as u32,
-        env_h: ENV_H as u32,
+        env_w: l.env_w as u32,
+        env_h: l.env_h as u32,
         cam: flat.camera,
         width: launch.width,
         height: launch.height,
@@ -356,7 +355,7 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
     let mut rgba = vec![0.0f32; w * h * 4];
     let mut err = [0 as c_char; 512];
     // SAFETY: every `Slice` in `scene` borrows a live slice of `flat` with
-    // its own length (`env` counts floats: ENV_W*ENV_H RGB triples, or 0),
+    // its own length (`env` counts floats: env_w*env_h RGB triples, or 0),
     // `tri_pmf` matches `tris` and every index in `emitters` is a triangle
     // (`FlatScene::build_lights`); `rgba` holds the w*h float4s the shim
     // writes; `err` is NUL-terminated by the shim's snprintf within its
