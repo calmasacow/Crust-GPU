@@ -138,13 +138,13 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
 
 - Materials: OpenPBR's base slab, coat, fuzz, transmission and emission;
   `UsdPreviewSurface` with its textures and normal map; MaterialX with every
-  BSDF leaf, thin films and absorbing interiors. A MaterialX material whose
-  interior scatters shades as grey, as does one whose program needs more than
-  128 slots; its curves and primvars
-  read their defaults on the device; a MaterialX cutout renders opaque; subsurface and thin-film are dropped, a
-  scattering transmission interior keeps only its absorption, and
-  anisotropy is ignored (isotropic GGX at the authored roughness);
-  `base_color` textures, Ptex and normal maps are not read.
+  BSDF leaf, thin films, subsurface and absorbing interiors. Native OpenPBR
+  drops subsurface and thin film (MaterialX keeps them), and its scattering
+  transmission interior keeps only its absorption. A MaterialX material whose
+  interior scatters shades grey, as does one whose program needs more than 128
+  slots; MaterialX curves and primvars read their defaults; cutouts render
+  opaque; anisotropy is ignored (isotropic GGX at the authored roughness);
+  Ptex, streamed `.tx` and procedural textures read their fallbacks.
 - Geometry: one instance level — a nested prototype is baked into its top-level one, so
   a deeply nested scene stores more than the CPU does (IAS-of-IAS is the fix). Emitting
   placements are baked to world space (an instanced light field costs its full count).
