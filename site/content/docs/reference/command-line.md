@@ -85,6 +85,7 @@ The flags of `crust render`:
 | [`--tx-color-space`](#tx-color-space) | colour space | `ACEScg` | — |
 | [`--scanline`](#scanline) | flag | off (tiles) | — |
 | [`--checkpoint`](#checkpoint) | seconds | off | — |
+| [`--device`](#device) | `cpu` / `optix` | `cpu` | — |
 | [`--stats`](#stats) | flag | off | — |
 | [`--profile`](#profile) | flag | off | — |
 | [`--stats-json`](#stats-json) | path or `-` | off | — |
@@ -667,6 +668,39 @@ says no preview will be written, and the render goes on.
 crust render -i scene.usda -s 4096 --checkpoint 10 -o out.exr
 # out.png appears within about ten seconds and is rewritten every ten
 ```
+
+### device
+
+`--device <cpu|optix>`
+
+Where the render runs. `cpu`, the default, is the renderer every other page describes.
+`optix` traces on an NVIDIA RTX GPU through OptiX, in a `crust` built with the `optix`
+feature (it needs the CUDA toolkit's `nvcc` and the OptiX 9 headers at `OPTIX_ROOT` to
+build, and an NVIDIA driver to run):
+
+```bash
+OPTIX_ROOT=/path/to/optix-sdk cargo build --release --features optix
+crust render -i scene.usda -s 1024 --device optix -o out.exr
+```
+
+The GPU path renders the beauty of a subset of what the CPU does: OpenPBR's base slab
+(diffuse, specular, metal), its coat, fuzz, transmission (thick, dispersive or
+thin-walled) and emission; `UsdPreviewSurface` with its UV/UDIM textures and normal
+map, filtered as the CPU filters them; MaterialX materials — every BSDF leaf (diffuse, dielectric, conductor,
+generalized Schlick, sheen, translucent, subsurface as a random walk, Chiang hair), thin
+films, EDFs and interiors that absorb; meshes, and spheres, disks and tubes as fine triangle meshes; rect, sphere, disk and cylinder lights, dome lights and distant lights,
+each sampled directly and weighted against BSDF sampling. It takes exactly `-s` samples
+per pixel (no adaptive stop) and honours `--indirect-clamp` and the maximum depth as the
+CPU does, and draws its samples from the CPU's Sobol sequence, so an unclamped render
+converges to the same image with the same noise level, though not the same noise
+pattern pixel for pixel.
+
+What it renders only approximately is named, one warning line per kind, before the
+render starts: a MaterialX material whose interior volume scatters shades as grey, streamed `.tx` and Ptex textures read their fallback, the subsurface and thin-film lobes are dropped, a scattering glass
+interior only absorbs, curves are dropped, shaped or textured lights emit uniformly,
+cutouts are opaque, moving geometry is frozen at shutter open, and an orthographic or
+depth-of-field camera is a pinhole. Render products (AOVs), `--region`, volumes and
+`--checkpoint` are refused with an error.
 
 ### Interrupting a render
 

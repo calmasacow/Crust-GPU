@@ -1,0 +1,150 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    doc = "GPU-vs-CPU test of transmission: a thick tinted glass sphere (interior Beer-Lambert), a dispersive rough glass sphere, a clear depth-0 glass with an interface tint, and a thin-walled orange pane (straight pass-through, shadows through it) over a grey floor, lit by a sphere light behind the pane and the sky."
+)
+
+def Xform "World"
+{
+    def DomeLight "Sky"
+    {
+        asset inputs:texture:file = @../../../../samples/sky_gradient.exr@
+        token inputs:texture:format = "latlong"
+    }
+
+    def Camera "Cam"
+    {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 0.9701425, -0.2425356, 0), (0, 0.2425356, 0.9701425, 0), (0, 3, 9, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 20.25
+    }
+
+    def Scope "Materials"
+    {
+        def Material "floor"
+        {
+            token outputs:surface.connect = </World/Materials/floor/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.5, 0.5, 0.5)
+                float inputs:specularRoughness = 0.8
+                token outputs:surface
+            }
+        }
+        def Material "tinted_glass"
+        {
+            token outputs:surface.connect = </World/Materials/tinted_glass/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                float inputs:specularRoughness = 0.05
+                float inputs:specularIor = 1.5
+                float inputs:transmissionWeight = 1.0
+                color3f inputs:transmissionColor = (0.3, 0.8, 0.5)
+                float inputs:transmissionDepth = 1.5
+                token outputs:surface
+            }
+        }
+        def Material "dispersive_glass"
+        {
+            token outputs:surface.connect = </World/Materials/dispersive_glass/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                float inputs:specularRoughness = 0.25
+                float inputs:specularIor = 1.55
+                float inputs:transmissionWeight = 1.0
+                float inputs:transmissionDispersionScale = 1.0
+                float inputs:transmissionDispersionAbbeNumber = 20
+                token outputs:surface
+            }
+        }
+        def Material "surface_tint"
+        {
+            token outputs:surface.connect = </World/Materials/surface_tint/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                float inputs:specularRoughness = 0.1
+                float inputs:specularIor = 1.4
+                float inputs:transmissionWeight = 0.8
+                color3f inputs:transmissionColor = (0.9, 0.6, 0.9)
+                color3f inputs:baseColor = (0.2, 0.2, 0.6)
+                token outputs:surface
+            }
+        }
+        def Material "pane"
+        {
+            token outputs:surface.connect = </World/Materials/pane/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                float inputs:transmissionWeight = 1
+                color3f inputs:transmissionColor = (0.95, 0.55, 0.25)
+                float inputs:specularIor = 1.5
+                float inputs:specularRoughness = 0
+                bool inputs:geometryThinWalled = 1
+                token outputs:surface
+            }
+        }
+    }
+
+    def Mesh "Floor" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-20, 0, -20), (-20, 0, 20), (20, 0, 20), (20, 0, -20)]
+        rel material:binding = </World/Materials/floor>
+    }
+    def Mesh "Pane" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-5, 0, -2), (5, 0, -2), (5, 4, -2), (-5, 4, -2)]
+        rel material:binding = </World/Materials/pane>
+    }
+    def Sphere "Tinted" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.9
+        double3 xformOp:translate = (-2.2, 0.9, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Materials/tinted_glass>
+    }
+    def Sphere "Dispersive" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.9
+        double3 xformOp:translate = (0, 0.9, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Materials/dispersive_glass>
+    }
+    def Sphere "SurfaceTint" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.9
+        double3 xformOp:translate = (2.2, 0.9, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Materials/surface_tint>
+    }
+    def SphereLight "Key"
+    {
+        float inputs:radius = 0.5
+        color3f inputs:color = (40, 38, 34)
+        float inputs:intensity = 1.0
+        double3 xformOp:translate = (1, 3.5, -5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        int2 resolution = (320, 180)
+        int crust:maxDepth = 12
+    }
+}

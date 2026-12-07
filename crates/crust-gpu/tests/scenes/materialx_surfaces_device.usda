@@ -1,0 +1,15 @@
+#usda 1.0
+(
+    doc = "samples/materialx_surfaces.usda without its glTF ruby, whose Beer-Lambert volume the GPU does not render: the five MaterialX surfaces it does, compared GPU against CPU."
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1
+    subLayers = [@../../../../samples/materialx_surfaces.usda@]
+)
+
+over "World"
+{
+    over "GltfRuby" (active = false)
+    {
+    }
+}

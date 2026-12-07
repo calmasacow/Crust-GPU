@@ -105,7 +105,7 @@ pub(crate) fn commit_options() -> crust_rt::CommitOptions {
 pub use environment::EnvironmentMap;
 pub use error::Error;
 pub use filter::{FilterSampler, PixelFilter};
-pub use glam::{Mat3A, Mat4, Vec3A};
+pub use glam::{Affine3A, Mat3A, Mat4, Vec3A};
 pub use guiding::{GuidingConfig, GuidingField, SampleData};
 pub use hittable::{FaceHit, HitPart, HitRecord};
 pub use light::{
@@ -149,7 +149,10 @@ pub use stats::{
     PtexCacheStats, RayStats, RenderStats, SceneCounters, SubdivisionCounters, TextureCacheStats,
     current_memory_bytes, machine_memory_bytes, peak_memory_bytes,
 };
-pub use texture::{ColorSpace, PtexRef, PtexTexture, ResolvedColorSpace, Texture2D, TextureRef};
+pub use texture::{
+    ColorSpace, LevelTexels, PtexRef, PtexTexture, ResolvedColorSpace, Texture2D, TextureLevels,
+    TextureRef, TileLevels,
+};
 pub use tracer::{
     DEFAULT_ADAPTIVE_NEIGHBOUR_TOLERANCE, DEFAULT_INDIRECT_CLAMP, DEFAULT_LIGHT_SAMPLES,
     MAX_LIGHT_SAMPLES, PixelRect, ProgressCallback, RenderControl, RenderOutcome, RenderSettings,

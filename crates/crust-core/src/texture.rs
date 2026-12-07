@@ -84,4 +84,4 @@ pub use crate::color::{ColorSpace, ResolvedColorSpace};
 /// second vtable hop on every texel fetch that fat LTO cannot remove — and a
 /// blanket `impl` bridging the two is forbidden by the orphan rule anyway.
 /// `Texture2D` is the crust-side name; it is the same trait.
-pub use crust_mtlx::{Texture as Texture2D, TextureRef};
+pub use crust_mtlx::{LevelTexels, Texture as Texture2D, TextureLevels, TextureRef, TileLevels};

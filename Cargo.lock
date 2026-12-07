@@ -577,6 +577,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crust-gpu"
+version = "0.8.0"
+dependencies = [
+ "bytemuck",
+ "cc",
+ "crust-assets",
+ "crust-core",
+ "crust-mtlx",
+ "glam",
+ "openqmc-rs",
+]
+
+[[package]]
 name = "crust-jit"
 version = "0.8.0"
 dependencies = [
@@ -612,6 +625,7 @@ dependencies = [
  "clap",
  "crust-assets",
  "crust-core",
+ "crust-gpu",
  "ctrlc",
  "exr",
  "image",

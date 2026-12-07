@@ -1,0 +1,35 @@
+[package]
+name = "crust-gpu"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Crust Render's GPU seam: the scene flattened to plain-data buffers a device backend (OptiX first) uploads as-is"
+
+[lib]
+name = "crust_gpu"
+path = "src/lib.rs"
+
+[features]
+# The CUDA + OptiX backend. Off by default: it needs nvcc (CUDA 12.8+),
+# the OptiX 9 headers at OPTIX_ROOT and an NVIDIA driver; without it the
+# crate is the vendor-neutral flat scene alone and builds anywhere.
+optix = ["dep:cc"]
+
+[dependencies]
+crust-core = { path = "../crust-core" }
+bytemuck = { version = "1.25", features = ["derive"] }
+
+[dev-dependencies]
+# The reference the device sampler is pinned to (`tests/qmc.rs`).
+openqmc-rs = "0.2.4"
+# Decodes the test scenes' textures, as the CLI does: without it
+# `Scene::from_usd` reads every texture as its fallback.
+crust-assets = { path = "../crust-assets" }
+# `tests/mtlx.rs` compiles MaterialX fixtures as crust-jit's tests do.
+crust-mtlx = { path = "../crust-mtlx" }
+glam.workspace = true
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }

@@ -34,8 +34,8 @@ use crate::prim::{
     clip_box, triangle_hit_from_barycentric,
 };
 use crate::ray::{Ray, RayMask};
-use crate::scene::Piece;
 use crate::scene::PrimitiveBreakdown;
+use crate::scene::{NormalVisitor, Piece};
 use crate::triangle::{
     Hit4, RayShear, Tri4, Tri4i, clip_triangle_aabb, triangle_intersect_sheared,
 };
@@ -671,6 +671,7 @@ impl Bvh {
         to_world: Option<&Affine3A>,
         f: &mut dyn FnMut(u32, Piece),
         part: VisitPart,
+        mut normal: Option<&mut NormalVisitor<'_>>,
     ) {
         let point = |p: Vec3A| to_world.map_or(p, |m| m.transform_point3a(p));
         let base = self.geom_base;
@@ -691,6 +692,17 @@ impl Bvh {
                 }
                 let [a, b, c] = self.tri_verts(rec);
                 f(id, Piece::Triangle([point(a), point(b), point(c)]));
+                if let Some(g) = normal.as_mut() {
+                    // Normals take the inverse transpose; length is the
+                    // reader's to restore.
+                    let nm = to_world.map(|m| m.matrix3.inverse().transpose());
+                    let n = self.tri_normals(rec);
+                    g(
+                        n.map(|n| n.map(|v| nm.map_or(v, |m| m * v))),
+                        rec.mask,
+                        rec.prim_id,
+                    );
+                }
             }
         }
         let bounds = |b: AABB| match to_world {
@@ -706,6 +718,16 @@ impl Bvh {
             let (id, m) = p.id_and_mask();
             if ids.contains(&id) && mask.sees(m) {
                 f(id, Piece::Bounds(bounds(p.bbox())));
+                // A caller that wants normals gets the shape too, tessellated.
+                if let Some(g) = normal.as_mut() {
+                    let point = |v: Vec3A| to_world.map_or(v, |m| m.transform_point3a(v));
+                    let nm = to_world.map(|m| m.matrix3.inverse().transpose());
+                    let dir = |v: Vec3A| nm.map_or(v, |m| m * v);
+                    p.tessellate(&mut |tri, n| {
+                        f(id, Piece::Triangle(tri.map(point)));
+                        g(Some(n.map(dir)), m, u32::MAX);
+                    });
+                }
             }
         }
         let cubics: &[CubicCurvePrim] = if part == VisitPart::Cubics {
@@ -731,8 +753,24 @@ impl Bvh {
             }
             let l2w = inst.l2w_at_open();
             let l2w = to_world.map_or(l2w, |m| *m * l2w);
-            inst.scene
-                .visit_inner(mask, &l2w, &mut |_, piece| f(id, piece));
+            // `visit` names a piece by its attach id; a caller that asks
+            // for normals is shading it, so it gets the id a hit on it
+            // reports — the inner id under a forwarding offset, the
+            // instance's label otherwise (`InstancePrim::hit`).
+            let shading = normal.is_some();
+            let hit_id = |inner: u32| {
+                if inst.id_offset == crate::prim::NO_ID_OFFSET {
+                    inst.geom_id
+                } else {
+                    inst.id_offset + inner
+                }
+            };
+            inst.scene.visit_inner(
+                mask,
+                &l2w,
+                &mut |inner, piece| f(if shading { hit_id(inner) } else { id }, piece),
+                normal.as_mut().map(|g| &mut **g as &mut NormalVisitor<'_>),
+            );
         }
     }
 
@@ -748,6 +786,11 @@ impl Bvh {
 
     #[cfg(feature = "traversal-stats")]
     pub(crate) fn instances(&self) -> &[InstancePrim] {
+        &self.instances
+    }
+
+    /// The tree's instance placements.
+    pub(crate) fn instance_prims(&self) -> &[InstancePrim] {
         &self.instances
     }
 
