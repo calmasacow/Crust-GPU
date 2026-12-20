@@ -183,6 +183,14 @@ mod optix {
         );
     }
 
+    /// Cutouts: a glTF leaf card's alpha mask (MaterialX opacity program),
+    /// a translucent OpenPBR ghost (constant opacity).
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn cutout() {
+        matches_cpu("materialx_cutout.usda", 128, 72, 512);
+    }
+
     /// Every UsdLux light: a shaped spot (cone, softness, focus), an IES
     /// fixture, a textured window card, disk, tube, ellipsoid, dome.
     #[test]

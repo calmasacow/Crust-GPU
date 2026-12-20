@@ -118,6 +118,7 @@ orders of magnitude above. Measured on an RTX 5080 (128×96, `--indirect-clamp 0
 | rectlight (rect light, 512 spp) | 9.95e-6 | 1.02e-5 | 0.05950 / 0.05951 |
 | nested_instancing (512 spp) | 2.89e-5 | 4.92e-5 | (0.77111, 0.78785, 0.74441) / (0.77113, 0.78786, 0.74442) |
 | usdlux (cone, focus, IES, textured rect; 128×72, 512 spp) | 1.53e-2 | 1.48e-2 | (0.23004, 0.15534, 0.12424) / (0.23015, 0.15543, 0.12428) |
+| materialx_cutout (leaf-card mask, translucent ghost; 128×72, 512 spp) | 3.58e-3 | 4.15e-3 | (0.42463, 0.42636, 0.44787) / (0.42493, 0.42660, 0.44803) |
 | domelight (HDRI + sun, 512 spp) | 4.80e-3 | 3.97e-2 | (0.8504, 0.7919, 0.7470) / (0.8519, 0.7933, 0.7481) |
 | openpbr_coat (coat, fuzz, metal; 512 spp) | 2.50e-4 | 3.89e-4 | (1.0997, 0.6258, 0.6263) / (1.0998, 0.6258, 0.6263) |
 | usdpreview_textured (UDIM, EXR, masks, normal map; 512 spp) | 1.07e-5 | 2.19e-4 | (0.36755, 0.25849, 0.26327) / (0.36756, 0.25849, 0.26327) |
@@ -143,13 +144,15 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
   drops subsurface and thin film (MaterialX keeps them), and its scattering
   transmission interior keeps only its absorption. A MaterialX material whose
   interior scatters shades grey, as does one whose program needs more than 128
-  slots; MaterialX curves and primvars read their defaults; cutouts render
-  opaque; anisotropy is ignored (isotropic GGX at the authored roughness);
+  slots; MaterialX curves and primvars read their defaults; anisotropy is ignored (isotropic GGX at the authored roughness);
   Ptex, streamed `.tx` and procedural textures read their fallbacks.
 - Geometry: one instance level — a nested prototype is baked into its top-level one, so
   a deeply nested scene stores more than the CPU does (IAS-of-IAS is the fix). Emitting
   placements are baked to world space (an instanced light field costs its full count).
-  No motion blur, no curves, no cutouts, no displacement beyond what import bakes.
+  No motion blur, no curves, no displacement beyond what import bakes. Cutouts
+  (OpenPBR / preview constant opacity, a MaterialX opacity program) are passed by
+  a coin on paths and attenuate shadow rays by `1 − opacity`, as on the CPU; a
+  `UsdPreviewSurface` textured opacity mask is still ignored (reported).
 - Every `--device optix` run pays ~330 MiB of host RSS for the CUDA context and the
   driver's OptiX module, whatever the scene.
 - Lights: light linking ignored. Shaping (focus, cone, IES) and `RectLight`

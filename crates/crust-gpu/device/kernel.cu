@@ -36,6 +36,7 @@ __device__ __forceinline__ float pow5(float x) { float x2 = x * x; return x2 * x
 #define K_NEE 0
 #define K_BSDF 2
 #define K_RR 5
+#define K_CUTOUT 9
 #define K_THIN 10
 #define K_SSS 8
 
@@ -698,17 +699,24 @@ __device__ V3 tri_shading_normal(const GpuTriangle& t, float b1, float b2) {
 // walls pass their straight transmittance, anything else blocks
 // (path.rs `through_boundaries`). Exact, no coin: a shadow ray's thin
 // walls are evaluated, not sampled. Plain occlusion when no thin walls.
+__device__ float opacity_at(const GpuMaterial& m, const GpuTriangle& t, const Hit& h, V3 o, V3 d,
+                           const MxVal* slots);
 __device__ V3 shadow(V3 o, V3 d, float tmax) {
-    if (!params.has_thin_walls) return occluded(o, d, tmax) ? v3s(0.f) : v3s(1.f);
+    if (!params.has_thin_walls && !params.has_cutouts) return occluded(o, d, tmax) ? v3s(0.f) : v3s(1.f);
     V3 kept = v3s(1.f);
     for (int crossing = 0; crossing < 256; ++crossing) {
         Hit h = trace(o, d, MASK_SHADOW, tmax);
         if (!h.hit) return kept;
         const GpuTriangle& t = h.w;
         const GpuMaterial& m = params.mats[t.material];
-        if (!(m.flags & MAT_THIN_WALLED)) return v3s(0.f);
+        // A cutout passes 1 − opacity, a thin wall its transmittance where
+        // present (path.rs `cutout_through`, presence and transmission
+        // combined); anything else blocks.
+        const float op = params.has_cutouts ? opacity_at(m, t, h, o, d, nullptr) : 1.f;
+        const bool thin = (m.flags & MAT_THIN_WALLED) != 0;
+        if (op >= 1.f && !thin) return v3s(0.f);
         float c = fabsf(dot(d, tri_shading_normal(t, h.b1, h.b2)));
-        kept = kept * thin_transmittance(m, c);
+        kept = kept * (v3s(1.f - op) + (thin ? thin_transmittance(m, c) : v3s(0.f)) * op);
         if (!(maxc(kept) > 0.f)) return v3s(0.f);
         // Resume just past the wall (path.rs `resume_before`).
         float step = h.t + fmaxf(h.t, 1.f) * 1e-4f;
@@ -937,6 +945,32 @@ __device__ V3 escaped(V3 d, float bsdf_pdf) {
     return L;
 }
 
+// A hit's opacity, clamped to [0, 1], non-finite opaque (material.rs
+// `opacity`): the MaterialX program's opacity slot when it has one — read
+// from `slots` when the caller ran the program already, else run here,
+// point-sampled — else the constant `1 − transparency`.
+__device__ float opacity_at(const GpuMaterial& m, const GpuTriangle& t, const Hit& h, V3 o, V3 d,
+                           const MxVal* slots) {
+    float op = 1.f - m.transparency;
+    if (m.mtlx != 0xffffffffu && params.mtlx[m.mtlx].opacity != 0xffffffffu) {
+        const GpuMtlx& gm = params.mtlx[m.mtlx];
+        MxVal own[MX_MAX_SLOTS];
+        if (!slots) {
+            V3 si = tri_shading_normal(t, h.b1, h.b2);
+            V3 n = dot(si, d) < 0.f ? si : si * -1.f, tg = tri_tangent(t), pm = o + d * h.t;
+            float b0 = 1.f - h.b1 - h.b2;
+            MxCtx c = {{b0 * t.uv[0][0] + h.b1 * t.uv[1][0] + h.b2 * t.uv[2][0],
+                        b0 * t.uv[0][1] + h.b1 * t.uv[1][1] + h.b2 * t.uv[2][1]},
+                       {n.x, n.y, n.z}, {tg.x, tg.y, tg.z}, {d.x, d.y, d.z}, {pm.x, pm.y, pm.z}, 0.f};
+            mx_eval(params.mx_consts + gm.first_const, gm.n_consts, params.mx_ops + gm.first_op, gm.n_ops,
+                    params.mx_imms, c, own);
+            slots = own;
+        }
+        op = slots[gm.opacity].v[0];
+    }
+    return isfinite(op) ? fminf(fmaxf(op, 0.f), 1.f) : 1.f;
+}
+
 // ---- Programs ---------------------------------------------------------------
 // Mirrors tracer/path.rs: `max_depth` scattering vertices; the ray after the
 // last collects surface emission but never the background; Russian roulette
@@ -964,7 +998,7 @@ extern "C" __global__ void __raygen__path() {
 
     V3 Ld = v3s(0.f), Li = v3s(0.f), beta = v3s(1.f);
     float prev_pdf = 0.f;  // BSDF pdf of the segment being traced; 0 on the camera ray
-    unsigned mask = MASK_CAMERA, passes = 0, walls = 0;
+    unsigned mask = MASK_CAMERA, passes = 0, walls = 0, cuts = 0;
     // The interior a refracted path travels in (tracer `cross_boundary`):
     // entered through a thick dielectric's front face, left through its back.
     V3 sigma_t = v3s(0.f);
@@ -1014,6 +1048,19 @@ extern "C" __global__ void __raygen__path() {
                        uv_width};
             mx_eval(params.mx_consts + gm.first_const, gm.n_consts, params.mx_ops + gm.first_op, gm.n_ops,
                     params.mx_imms, c, mxs);
+        }
+        // A cutout: present by a coin against its opacity, else the path
+        // passes untouched — no vertex, no depth (path.rs `pass_cutouts`).
+        if (params.has_cutouts && cuts < 256) {
+            const float op = opacity_at(m, tri, h, o, d, is_mx ? mxs : nullptr);
+            if (op < 1.f &&
+                qmc_rnd(qmc_domain(qmc_domain(qmc_domain(path, (int)depth), K_CUTOUT), (int)cuts)) >= op) {
+                ++cuts;
+                float step = h.t + fmaxf(h.t, 1.f) * 1e-4f;
+                o = o + d * step;
+                cone_w += cone_s * step;
+                continue;
+            }
         }
         V3 ng;
         tri_area(tri, ng);

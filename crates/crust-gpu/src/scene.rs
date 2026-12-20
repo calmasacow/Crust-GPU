@@ -135,7 +135,8 @@ pub struct GpuMaterial {
     /// Index into [`FlatLights::shapes`] for a shaped or textured light's
     /// surface; `u32::MAX` for none.
     pub shape: u32,
-    pub _pad: u32,
+    /// `1 − geometry_opacity`: 0 opaque (the default), up to 1 absent.
+    pub transparency: f32,
 }
 
 /// A thin-walled transmissive sheet: straight through, no interior.
@@ -214,7 +215,8 @@ pub struct GpuMtlx {
     pub can_emit: u32,
     /// The interior volume's absorption slot; `u32::MAX` for none.
     pub absorption: u32,
-    pub _pad: u32,
+    /// The program's opacity slot (a cutout); `u32::MAX` for none.
+    pub opacity: u32,
 }
 
 /// Every MaterialX material the device shades, pooled. Node, op and slot
@@ -310,14 +312,13 @@ pub struct Unsupported {
     pub lobes: usize,
     /// An orthographic or depth-of-field camera: rendered as a pinhole.
     pub camera: bool,
-    /// Cutout (opacity) materials: rendered opaque.
-    pub cutouts: bool,
     /// Moving geometry: rendered at shutter open.
     pub motion: bool,
     /// Textures the device cannot take (streamed `.tx`, Ptex, procedural):
     /// their inputs read their fallback.
     pub textures: usize,
-    /// `UsdPreviewSurface` cutouts or non-`st` charts: ignored.
+    /// `UsdPreviewSurface` textured cutout masks or non-`st` charts: ignored
+    /// (a constant opacity is a cutout the device takes).
     pub preview_extras: usize,
 }
 
@@ -492,6 +493,11 @@ impl FlatScene {
             out.materials[id as usize].mtlx = u32::MAX;
             out.materials[id as usize].shape = u32::MAX;
             if let Some(m) = mat.as_openpbr().or(preview.map(|p| p.base()))
+                && m.geometry_opacity.is_finite()
+            {
+                out.materials[id as usize].transparency = 1.0 - m.geometry_opacity.clamp(0.0, 1.0);
+            }
+            if let Some(m) = mat.as_openpbr().or(preview.map(|p| p.base()))
                 && m.geometry_thin_walled
                 && m.transmission_weight > 0.0
             {
@@ -525,7 +531,6 @@ impl FlatScene {
         out.add_geometry(world);
         out.camera = camera_basis(camera);
         out.unsupported.camera = camera.is_orthographic() || camera.has_depth_of_field();
-        out.unsupported.cutouts = world.has_cutouts();
         out.unsupported.motion = world.has_motion();
         out.build_lights(lights);
         out
@@ -769,9 +774,6 @@ impl FlatScene {
         if program.slots() > MX_MAX_SLOTS {
             return grey(self);
         }
-        if m.has_presence() {
-            self.unsupported.cutouts = true;
-        }
         let x = &mut self.mtlx;
         x.max_slots = x.max_slots.max(program.slots());
         x.materials.push(GpuMtlx {
@@ -786,7 +788,7 @@ impl FlatScene {
             thin_walled: closures.thin_walled,
             can_emit: u32::from(crust_core::Material::may_emit(m)),
             absorption: closures.absorption,
-            _pad: 0,
+            opacity: m.closures().opacity.unwrap_or(u32::MAX),
         });
         // An op's immediate index is the material's own; pool them.
         let first_imm = x.imms.len() as u32;

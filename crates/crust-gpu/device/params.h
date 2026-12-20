@@ -39,6 +39,6 @@ struct Params {
     unsigned width, height, max_depth, seed, sample;
     float clamp;
     float pixel_span;
-    unsigned has_thin_walls;
+    unsigned has_thin_walls, has_cutouts;
     float4* accum;
 };

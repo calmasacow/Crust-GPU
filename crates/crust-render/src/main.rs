@@ -1623,7 +1623,6 @@ fn optix_scene(
                 usize::from(u.camera),
                 "orthographic or depth-of-field camera, rendered as a pinhole",
             ),
-            (usize::from(u.cutouts), "cutout materials, rendered opaque"),
             (
                 usize::from(u.motion),
                 "moving geometry, rendered at shutter open",

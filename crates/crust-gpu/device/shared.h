@@ -49,7 +49,7 @@ struct GpuMaterial {
     uint32_t first_input, n_inputs;
     uint32_t mtlx;  // index into the MaterialX table, ~0: none
     uint32_t shape; // index into the light shapes, ~0: none
-    uint32_t _pad;
+    float transparency;  // 1 - geometry_opacity; 0 opaque
 };
 
 // A UsdLux light's shaping and texture (lux.rs `Shaping::factor`,
@@ -106,7 +106,7 @@ struct GpuDistant {
 struct GpuMtlx {
     uint32_t first_const, n_consts, first_op, n_ops;
     uint32_t root, first_node, first_emission, n_emission;
-    uint32_t thin_walled, can_emit, absorption, _pad;  // absorption: volume slot, ~0 none
+    uint32_t thin_walled, can_emit, absorption, opacity;  // volume / opacity slots, ~0 none
 };
 
 // A borrowed host slice: a struct of its own, as Rust's `Slice<T>` is, so

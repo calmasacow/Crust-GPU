@@ -240,7 +240,11 @@ void render(const CrustOptixScene& s, float* out) {
     p.seed = s.seed;
     p.clamp = s.clamp;
     p.pixel_span = s.pixel_span;
-    for (uint32_t i = 0; i < s.mats.len; ++i) p.has_thin_walls |= (s.mats.ptr[i].flags & MAT_THIN_WALLED) != 0;
+    for (uint32_t i = 0; i < s.mats.len; ++i) {
+        const GpuMaterial& m = s.mats.ptr[i];
+        p.has_thin_walls |= (m.flags & MAT_THIN_WALLED) != 0;
+        p.has_cutouts |= m.transparency > 0.f || (m.mtlx != 0xffffffffu && s.mtlx.ptr[m.mtlx].opacity != 0xffffffffu);
+    }
     p.accum = d_acc;
     Params* d_p = arena.alloc<Params>(sizeof(Params));
     oxlog[0] = 0;
