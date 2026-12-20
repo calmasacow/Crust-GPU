@@ -697,7 +697,7 @@ pattern pixel for pixel.
 
 What it renders only approximately is named, one warning line per kind, before the
 render starts: a MaterialX material whose interior volume scatters shades as grey, streamed `.tx` and Ptex textures read their fallback, the subsurface and thin-film lobes are dropped, a scattering glass
-interior only absorbs, curves are dropped, shaped or textured lights emit uniformly,
+interior only absorbs, curves are dropped,
 cutouts are opaque, moving geometry is frozen at shutter open, and an orthographic or
 depth-of-field camera is a pinhole. Render products (AOVs), `--region`, volumes and
 `--checkpoint` are refused with an error.

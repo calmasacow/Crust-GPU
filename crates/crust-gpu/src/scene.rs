@@ -47,6 +47,39 @@ pub struct GpuInstance {
     pub _pad: u32,
 }
 
+/// A UsdLux light's directional and positional factors (`lux.rs`
+/// `Shaping::factor`, `RectTexture::at`), multiplied into its surface's
+/// emission. Tables live in [`FlatLights::shape_data`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct GpuShape {
+    pub axis: [f32; 3],
+    /// ≤ 0: no focus.
+    pub focus: f32,
+    pub focus_tint: [f32; 3],
+    /// Radians; π or more: no cone.
+    pub cone_angle: f32,
+    pub cone_softness: f32,
+    /// IES: `angle_scale`, `1 / norm` (0: the profile emits nothing),
+    /// `n_v`, `n_h`, and where its polar angles start in `shape_data`
+    /// (azimuths follow, then `intensity[h][v]`); `n_v == 0`: no IES.
+    pub ies_angle_scale: f32,
+    pub ies_inv_norm: f32,
+    pub ies_n_v: u32,
+    pub ies_n_h: u32,
+    pub ies_first: u32,
+    /// World → light-local, row-major (columns of `Mat3A` as rows' entries).
+    pub world_to_light: [[f32; 3]; 3],
+    /// Texture: RGB texels at `tex_first` in `shape_data`, `tex_w × tex_h`
+    /// (0: none), read at `(p − origin)·dual_u`, `1 − (p − origin)·dual_v`.
+    pub tex_w: u32,
+    pub tex_h: u32,
+    pub tex_first: u32,
+    pub origin: [f32; 3],
+    pub dual_u: [f32; 3],
+    pub dual_v: [f32; 3],
+}
+
 /// "None" in [`GpuInstance::geom_id`] / [`GpuInstance::id_offset`].
 pub const NO_ID: u32 = u32::MAX;
 
@@ -99,7 +132,10 @@ pub struct GpuMaterial {
     pub n_inputs: u32,
     /// Index into [`FlatScene::mtlx`]'s materials; `u32::MAX` for none.
     pub mtlx: u32,
-    pub _pad: [u32; 2],
+    /// Index into [`FlatLights::shapes`] for a shaped or textured light's
+    /// surface; `u32::MAX` for none.
+    pub shape: u32,
+    pub _pad: u32,
 }
 
 /// A thin-walled transmissive sheet: straight through, no interior.
@@ -272,8 +308,6 @@ pub struct Unsupported {
     /// thin-film, and a transmission interior that scatters (its absorption
     /// is kept). Base slab, coat, fuzz and transmission it does.
     pub lobes: usize,
-    /// Emitters with shaping or a texture: rendered uniform.
-    pub shaped_lights: usize,
     /// An orthographic or depth-of-field camera: rendered as a pinhole.
     pub camera: bool,
     /// Cutout (opacity) materials: rendered opaque.
@@ -317,6 +351,10 @@ pub struct FlatLights {
     pub env_conditional: Vec<f32>,
     pub env_pdf_uv: Vec<f32>,
     pub distant: Vec<GpuDistant>,
+    /// Shaped and textured lights' factors, and the floats their IES tables
+    /// and texels take.
+    pub shapes: Vec<GpuShape>,
+    pub shape_data: Vec<f32>,
     /// Selection probabilities: the emitters as one light, then each light
     /// at infinity (the dome first when there is one).
     pub p_emitters: f32,
@@ -452,6 +490,7 @@ impl FlatScene {
                     }
                 });
             out.materials[id as usize].mtlx = u32::MAX;
+            out.materials[id as usize].shape = u32::MAX;
             if let Some(m) = mat.as_openpbr().or(preview.map(|p| p.base()))
                 && m.geometry_thin_walled
                 && m.transmission_weight > 0.0
@@ -477,7 +516,8 @@ impl FlatScene {
                     out.materials[id as usize].flags |= MAT_ONE_SIDED;
                 }
                 if e.shaping().is_some() || e.has_texture() {
-                    out.unsupported.shaped_lights += 1;
+                    let shape = out.lights.add_shape(e);
+                    out.materials[id as usize].shape = shape;
                 }
             }
         }
@@ -702,6 +742,7 @@ impl FlatScene {
                 specular_roughness: 0.3,
                 specular_weight: 1.0,
                 mtlx: u32::MAX,
+                shape: u32::MAX,
                 ..Default::default()
             };
         };
@@ -828,9 +869,13 @@ impl FlatScene {
 
     fn build_lights(&mut self, lights: &LightList) {
         let l = &mut self.lights;
-        // Emitters by power: luminance × area × (π or 2π).
+        // Emitters by power: luminance × area × (π or 2π). A shaped or
+        // textured light's triangles are then rescaled so they sum to the
+        // light's own power (`Light::power`, its shaping integrated): a
+        // narrow spot is picked as rarely as it lights.
         l.tri_pmf = vec![0.0; self.top_triangles];
         let mut powers = Vec::new();
+        let mut scale_of = std::collections::HashMap::<u32, f32>::new();
         for (i, t) in self.triangles[..self.top_triangles].iter().enumerate() {
             let m = &self.materials[t.material as usize];
             let [a, b, c] = t.p.map(Vec3A::from);
@@ -844,8 +889,38 @@ impl FlatScene {
             if power > 0.0 && power.is_finite() {
                 l.emitters.push(i as u32);
                 powers.push(power);
+                if m.shape != u32::MAX {
+                    *scale_of.entry(t.material).or_default() += power;
+                }
             }
         }
+        // Unshaped sum per shaped material → its light's shaped power.
+        for light in lights.lights() {
+            if let Some(id) = light.geom_id()
+                && let Some(sum) = scale_of.get_mut(&id)
+            {
+                let shaped = light.power(crust_core::Luma::REC709).unwrap_or(*sum);
+                *sum = if *sum > 0.0 && shaped.is_finite() {
+                    shaped.max(0.0) / *sum
+                } else {
+                    1.0
+                };
+            }
+        }
+        for (k, &i) in l.emitters.iter().enumerate() {
+            if let Some(s) = scale_of.get(&self.triangles[i as usize].material) {
+                powers[k] *= s;
+            }
+        }
+        // A light whose shaping leaves it no power is never drawn: out of the
+        // table, its triangles' pmf 0 (a bounce hit then takes weight 1).
+        (l.emitters, powers) = l
+            .emitters
+            .iter()
+            .zip(&powers)
+            .filter(|(_, p)| **p > 0.0)
+            .map(|(&i, &p)| (i, p))
+            .unzip();
         let total: f32 = powers.iter().sum();
         l.emitter_cdf = std::iter::once(0.0)
             .chain(powers.iter().scan(0.0, |acc, p| {
@@ -941,6 +1016,46 @@ impl FlatScene {
 }
 
 impl FlatLights {
+    /// `e`'s shaping and texture as a [`GpuShape`]; returns its index.
+    fn add_shape(&mut self, e: &crust_core::Emissive) -> u32 {
+        let mut g = GpuShape {
+            cone_angle: 4.0,
+            ..Default::default()
+        };
+        if let Some(s) = e.shaping() {
+            g.axis = s.axis().into();
+            g.focus = s.focus;
+            g.focus_tint = s.focus_tint.into();
+            g.cone_angle = s.cone_angle_deg.to_radians();
+            g.cone_softness = s.cone_softness.clamp(0.0, 1.0);
+            let m = s.world_to_light();
+            g.world_to_light = [0, 1, 2].map(|r| [m.x_axis[r], m.y_axis[r], m.z_axis[r]]);
+            if let Some(ies) = &s.ies {
+                let p = &ies.profile;
+                let norm = if ies.normalize { p.power() } else { 1.0 };
+                g.ies_angle_scale = ies.angle_scale;
+                g.ies_inv_norm = if norm > 0.0 { 1.0 / norm } else { 0.0 };
+                g.ies_n_v = p.v_angles().len() as u32;
+                g.ies_n_h = p.h_angles().len() as u32;
+                g.ies_first = self.shape_data.len() as u32;
+                self.shape_data.extend_from_slice(p.v_angles());
+                self.shape_data.extend_from_slice(p.h_angles());
+                self.shape_data.extend(p.intensity().iter().flatten());
+            }
+        }
+        if let Some(t) = e.texture() {
+            let (img, origin, du, dv) = t.parts();
+            g.tex_w = img.width() as u32;
+            g.tex_h = img.height() as u32;
+            g.tex_first = self.shape_data.len() as u32;
+            self.shape_data
+                .extend(img.pixels().iter().flat_map(|p| p.to_array()));
+            (g.origin, g.dual_u, g.dual_v) = (origin.into(), du.into(), dv.into());
+        }
+        self.shapes.push(g);
+        (self.shapes.len() - 1) as u32
+    }
+
     /// Piecewise-constant 2D tables: texel weight `luminance × sin θ`. A
     /// black map keeps empty tables, and the device never samples it.
     fn build_env_tables(&mut self) {

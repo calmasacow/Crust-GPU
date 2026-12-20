@@ -17,6 +17,8 @@ struct Params {
     const float* env_conditional;
     const float* env_pdf_uv;
     const GpuDistant* distant;
+    const GpuShape* shapes;
+    const float* shape_data;
     const float* fuzz_ltc;
     const float4* texels;
     const GpuLevel* levels;

@@ -117,6 +117,7 @@ orders of magnitude above. Measured on an RTX 5080 (128×96, `--indirect-clamp 0
 | cornellbox (dome, 1024 spp) | 3.14e-4 | 3.50e-4 | 0.55556 / 0.55559 |
 | rectlight (rect light, 512 spp) | 9.95e-6 | 1.02e-5 | 0.05950 / 0.05951 |
 | nested_instancing (512 spp) | 2.89e-5 | 4.92e-5 | (0.77111, 0.78785, 0.74441) / (0.77113, 0.78786, 0.74442) |
+| usdlux (cone, focus, IES, textured rect; 128×72, 512 spp) | 1.53e-2 | 1.48e-2 | (0.23004, 0.15534, 0.12424) / (0.23015, 0.15543, 0.12428) |
 | domelight (HDRI + sun, 512 spp) | 4.80e-3 | 3.97e-2 | (0.8504, 0.7919, 0.7470) / (0.8519, 0.7933, 0.7481) |
 | openpbr_coat (coat, fuzz, metal; 512 spp) | 2.50e-4 | 3.89e-4 | (1.0997, 0.6258, 0.6263) / (1.0998, 0.6258, 0.6263) |
 | usdpreview_textured (UDIM, EXR, masks, normal map; 512 spp) | 1.07e-5 | 2.19e-4 | (0.36755, 0.25849, 0.26327) / (0.36756, 0.25849, 0.26327) |
@@ -151,8 +152,12 @@ and the fuller BSDF cost ~30%, the price of matching the CPU's noise per sample.
   No motion blur, no curves, no cutouts, no displacement beyond what import bakes.
 - Every `--device optix` run pays ~330 MiB of host RSS for the CUDA context and the
   driver's OptiX module, whatever the scene.
-- Lights: shaping and light textures ignored (uniform emission); light linking ignored;
-  the dome is resampled onto the largest dome map's own grid (texel for texel with
+- Lights: light linking ignored. Shaping (focus, cone, IES) and `RectLight`
+  textures are evaluated as `lux.rs` does (`GpuShape`, `shape_factor`), and a
+  shaped light is selected by its shaped power (`Light::power`), but still
+  sampled by area, not by its cone, so a narrow spot is noisier than on the CPU
+  (usdlux: GPU noise floor 2.2e-2 against the CPU's 6.7e-3); the dome is
+  resampled onto the largest dome map's own grid (texel for texel with
   the CPU for one unrotated map; several or rotated domes are resampled
   nearest-texel), and a constant dome alone takes 1024 × 512.
 - Subsurface walks diverge: one thread walks hundreds of steps while its warp

@@ -210,6 +210,8 @@ void render(const CrustOptixScene& s, float* out) {
     p.env_marginal = opt(s.env_marginal.ptr, s.env_marginal.len);
     p.env_conditional = opt(s.env_conditional.ptr, s.env_conditional.len);
     p.env_pdf_uv = opt(s.env_pdf_uv.ptr, s.env_pdf_uv.len);
+    p.shapes = opt(s.shapes.ptr, s.shapes.len);
+    p.shape_data = opt(s.shape_data.ptr, s.shape_data.len);
     p.distant = opt(s.distant.ptr, s.distant.len);
     p.fuzz_ltc = opt(s.fuzz_ltc.ptr, s.fuzz_ltc.len);
     p.texels = reinterpret_cast<const float4*>(opt(s.texels.ptr, s.texels.len));

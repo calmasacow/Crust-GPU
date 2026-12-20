@@ -1620,10 +1620,6 @@ fn optix_scene(
             ),
             (u.non_triangles, "curve geometry(s), dropped"),
             (
-                u.shaped_lights,
-                "shaped or textured light(s), emitting uniformly",
-            ),
-            (
                 usize::from(u.camera),
                 "orthographic or depth-of-field camera, rendered as a pinhole",
             ),

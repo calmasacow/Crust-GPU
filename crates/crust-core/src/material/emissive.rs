@@ -80,6 +80,11 @@ impl Emissive {
         self.color
     }
 
+    /// The positional colour map, when one is authored.
+    pub fn texture(&self) -> Option<&RectTexture> {
+        self.texture.as_deref()
+    }
+
     /// The directional falloff, when one is authored (a neutral one is
     /// dropped by [`Emissive::light`]).
     pub fn shaping(&self) -> Option<&Shaping> {

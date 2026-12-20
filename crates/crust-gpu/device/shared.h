@@ -48,7 +48,23 @@ struct GpuMaterial {
     uint32_t dispersion;
     uint32_t first_input, n_inputs;
     uint32_t mtlx;  // index into the MaterialX table, ~0: none
-    uint32_t _pad[2];
+    uint32_t shape; // index into the light shapes, ~0: none
+    uint32_t _pad;
+};
+
+// A UsdLux light's shaping and texture (lux.rs `Shaping::factor`,
+// `RectTexture::at`); tables in `shape_data`.
+struct GpuShape {
+    float axis[3];
+    float focus;  // <= 0: none
+    float focus_tint[3];
+    float cone_angle;  // radians
+    float cone_softness;
+    float ies_angle_scale, ies_inv_norm;
+    uint32_t ies_n_v, ies_n_h, ies_first;  // n_v == 0: no IES
+    float world_to_light[3][3];
+    uint32_t tex_w, tex_h, tex_first;  // tex_w == 0: no texture
+    float origin[3], dual_u[3], dual_v[3];
 };
 
 struct GpuLevel { uint32_t offset, width, height, _pad; };
@@ -110,6 +126,8 @@ struct CrustOptixScene {
     SLICE(float, env_conditional);
     SLICE(float, env_pdf_uv);
     SLICE(GpuDistant, distant);
+    SLICE(GpuShape, shapes);
+    SLICE(float, shape_data);
     SLICE(float, fuzz_ltc);  // FUZZ_LTC_N² × [a⁻¹, b⁻¹, R]
     SLICE(float, texels);  // RGBA
     SLICE(GpuLevel, levels);
@@ -138,6 +156,7 @@ static_assert(sizeof(GpuTriangle) == 112, "GpuTriangle layout");
 static_assert(sizeof(GpuMaterial) == 176, "GpuMaterial layout");
 static_assert(sizeof(GpuDistant) == 32, "GpuDistant layout");
 static_assert(sizeof(GpuInstance) == 80, "GpuInstance layout");
+static_assert(sizeof(GpuShape) == 140, "GpuShape layout");
 static_assert(sizeof(GpuTexture) == 64, "GpuTexture layout");
 static_assert(sizeof(GpuTexInput) == 80, "GpuTexInput layout");
 static_assert(sizeof(MxVal) == 20, "MxVal layout");
@@ -146,5 +165,5 @@ static_assert(sizeof(MxImm) == 64, "MxImm layout");
 static_assert(sizeof(MxNode) == 84, "MxNode layout");
 static_assert(sizeof(MxEmission) == 20, "MxEmission layout");
 static_assert(sizeof(GpuMtlx) == 48, "GpuMtlx layout");
-static_assert(sizeof(CrustOptixScene) == 496, "CrustOptixScene layout: see optix.rs");
+static_assert(sizeof(CrustOptixScene) == 528, "CrustOptixScene layout: see optix.rs");
 #endif

@@ -762,9 +762,87 @@ __device__ float tri_area(const GpuTriangle& t, V3& ng) {
 // (b1, b2): the one answer for NEE and for a bounce that hits it, as
 // `Emissive::radiance_toward` is on the CPU. A coat attenuates it on the
 // way out, at the shading normal's cosine (openpbr `emitted_through_layers`).
+// lux.rs `IesProfile::eval`'s interval `[a[i], a[i+1])` holding x.
+__device__ bool ies_bracket(const float* a, unsigned n, float x, unsigned& i, float& t) {
+    unsigned upper = 0;
+    while (upper < n && a[upper] <= x) ++upper;
+    if (upper == 0 || upper >= n) return false;
+    i = upper - 1;
+    float span = a[i + 1] - a[i];
+    t = span > 0.f ? fminf(fmaxf((x - a[i]) / span, 0.f), 1.f) : 0.f;
+    return true;
+}
+
+// lux.rs `IesShaping::eval`: the profile toward emission direction `e`.
+__device__ float ies_eval(const GpuShape& s, V3 e) {
+    const float(*m)[3] = s.world_to_light;
+    V3 w = v3(-(m[0][0] * e.x + m[0][1] * e.y + m[0][2] * e.z), -(m[1][0] * e.x + m[1][1] * e.y + m[1][2] * e.z),
+              -(m[2][0] * e.x + m[2][1] * e.y + m[2][2] * e.z));
+    float len = sqrtf(dot(w, w));
+    if (!(len > 0.f) || s.ies_inv_norm == 0.f) return 0.f;
+    w = w * (1.f / len);
+    float theta = acosf(fminf(fmaxf(w.z, -1.f), 1.f));
+    float phi = atan2f(w.y, w.x);
+    if (phi < 0.f) phi += TAU;
+    const float* va = params.shape_data + s.ies_first;
+    const float* ha = va + s.ies_n_v;
+    const float* in = ha + s.ies_n_h;
+    unsigned nv = s.ies_n_v, nh = s.ies_n_h, hi, vi;
+    float dh, dv;
+    phi = fmodf(phi, TAU);
+    if (!ies_bracket(ha, nh, phi, hi, dh)) return 0.f;
+    float sc = s.ies_angle_scale;
+    theta = sc > 0.f ? theta / sc : sc < 0.f ? (PI - theta) / sc + PI : theta;
+    float last = va[nv - 1];
+    if (theta < 0.f) return 0.f;
+    if (theta >= last) {
+        if (!(theta == last || last >= PI - 1e-4f)) return 0.f;
+        vi = nv - 2;
+        dv = 1.f;
+    } else if (!ies_bracket(va, nv, theta, vi, dv)) {
+        return 0.f;
+    }
+    float i0 = in[hi * nv + vi] + dv * (in[hi * nv + vi + 1] - in[hi * nv + vi]);
+    float i1 = in[(hi + 1) * nv + vi] + dv * (in[(hi + 1) * nv + vi + 1] - in[(hi + 1) * nv + vi]);
+    return (i0 + dh * (i1 - i0)) * s.ies_inv_norm;
+}
+
+__device__ float smoothstep_lux(float t, float lo, float hi) {
+    float len = hi - lo;
+    if (len == 0.f) return t <= lo ? 0.f : 1.f;
+    t = fminf(fmaxf((t - lo) / len, 0.f), 1.f);
+    return t * t * (3.f - 2.f * t);
+}
+
+// lux.rs `Shaping::factor` times `RectTexture::at`: what a shaped or
+// textured light's emission at `p` leaving along `e` is multiplied by.
+__device__ V3 shape_factor(const GpuShape& s, V3 e, V3 p) {
+    V3 f = v3s(1.f);
+    float cos_off = fminf(fmaxf(dot(e, ld(s.axis)), -1.f), 1.f);
+    if (s.focus > 0.f) {
+        float ff = powf(fabsf(cos_off), s.focus);
+        f = f * (ld(s.focus_tint) * (1.f - ff) + v3s(ff));
+    }
+    float soft = (1.f - s.cone_softness) * s.cone_angle;
+    f = f * (1.f - smoothstep_lux(acosf(cos_off), soft, s.cone_angle));
+    if (s.ies_n_v) f = f * ies_eval(s, e);
+    if (s.tex_w) {
+        V3 d = p - ld(s.origin);
+        float u = dot(d, ld(s.dual_u)), v = 1.f - dot(d, ld(s.dual_v));
+        int x = min(max((int)(u * s.tex_w), 0), (int)s.tex_w - 1);
+        int y = min(max((int)(v * s.tex_h), 0), (int)s.tex_h - 1);
+        f = f * ld(params.shape_data + s.tex_first + 3 * (y * s.tex_w + x));
+    }
+    return f;
+}
+
 __device__ V3 emitted(const GpuTriangle& t, const GpuMaterial& m, V3 ng, V3 w, float b1, float b2) {
     if ((m.flags & MAT_ONE_SIDED) && dot(ng, w) <= 0.f) return v3s(0.f);
     V3 Le = ld(m.emission);
+    if (m.shape != 0xffffffffu) {
+        V3 p = ld(t.p[0]) * (1.f - b1 - b2) + ld(t.p[1]) * b1 + ld(t.p[2]) * b2;
+        Le = Le * shape_factor(params.shapes[m.shape], w, p);
+    }
     if (m.coat_weight > 0.f && !(m.flags & MAT_EMITTER_ONLY)) {
         V3 n = normalize(ld(t.n[0]) * (1.f - b1 - b2) + ld(t.n[1]) * b1 + ld(t.n[2]) * b2);
         Le = Le * coat_passage(m, fabsf(dot(w, n))) * coat_darkening(m);

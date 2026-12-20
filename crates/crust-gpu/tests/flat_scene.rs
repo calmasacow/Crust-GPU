@@ -183,6 +183,14 @@ mod optix {
         );
     }
 
+    /// Every UsdLux light: a shaped spot (cone, softness, focus), an IES
+    /// fixture, a textured window card, disk, tube, ellipsoid, dome.
+    #[test]
+    #[ignore = "needs an NVIDIA GPU with OptiX"]
+    fn usdlux() {
+        matches_cpu("usdlux.usda", 128, 72, 512);
+    }
+
     #[test]
     #[ignore = "needs an NVIDIA GPU with OptiX"]
     fn cornellbox() {

@@ -41,6 +41,8 @@ struct CScene {
     env_conditional: Slice<f32>,
     env_pdf_uv: Slice<f32>,
     distant: Slice<GpuDistant>,
+    shapes: Slice<crate::scene::GpuShape>,
+    shape_data: Slice<f32>,
     fuzz_ltc: Slice<f32>,
     texels: Slice<f32>,
     levels: Slice<GpuLevel>,
@@ -324,6 +326,8 @@ pub fn render(flat: &FlatScene, launch: Launch) -> Result<Buffer, String> {
         env_conditional: slice(&l.env_conditional, "texels")?,
         env_pdf_uv: slice(&l.env_pdf_uv, "texels")?,
         distant: slice(&l.distant, "distant lights")?,
+        shapes: slice(&l.shapes, "light shapes")?,
+        shape_data: slice(&l.shape_data, "light shape tables")?,
         fuzz_ltc: slice(bytemuck::cast_slice(crust_core::FUZZ_LTC_TABLE), "table")?,
         texels: slice(bytemuck::cast_slice(&flat.textures.texels), "texels")?,
         levels: slice(&flat.textures.levels, "levels")?,
@@ -387,10 +391,10 @@ mod tests {
     #[test]
     fn scene_layout_matches_c() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(offset_of!(super::CScene, cam), 400);
-        assert_eq!(offset_of!(super::CScene, width), 448);
-        assert_eq!(offset_of!(super::CScene, clamp), 468);
-        assert_eq!(offset_of!(super::CScene, module), 480);
-        assert_eq!(size_of::<super::CScene>(), 496);
+        assert_eq!(offset_of!(super::CScene, cam), 432);
+        assert_eq!(offset_of!(super::CScene, width), 480);
+        assert_eq!(offset_of!(super::CScene, clamp), 500);
+        assert_eq!(offset_of!(super::CScene, module), 512);
+        assert_eq!(size_of::<super::CScene>(), 528);
     }
 }
