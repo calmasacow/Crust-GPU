@@ -64,6 +64,12 @@ impl Emissive {
         self.one_sided
     }
 
+    /// Whether a positional colour map (`RectLight`'s texture) modulates
+    /// the emission.
+    pub fn has_texture(&self) -> bool {
+        self.texture.is_some()
+    }
+
     /// Whether emission is the same everywhere and in every direction — the
     /// case `emitted_at` answers without evaluating anything.
     fn is_uniform(&self) -> bool {
@@ -72,6 +78,11 @@ impl Emissive {
 
     pub fn color(&self) -> Vec3A {
         self.color
+    }
+
+    /// The positional colour map, when one is authored.
+    pub fn texture(&self) -> Option<&RectTexture> {
+        self.texture.as_deref()
     }
 
     /// The directional falloff, when one is authored (a neutral one is

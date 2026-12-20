@@ -1517,3 +1517,89 @@ fn visit_keeps_the_global_order_across_segments() {
         "instances last"
     );
 }
+
+/// `walk_instances` is `visit_with_normals` factored: the top level's own
+/// triangles, plus each prototype's placed by its transforms, are the
+/// flattened walk's triangles — and a prototype shared by several
+/// placements is handed out once.
+#[test]
+fn walk_instances_reassembles_the_flattened_scene() {
+    let quad = {
+        let mut b = SceneBuilder::new();
+        b.attach(quad_mesh());
+        Arc::new(b.commit())
+    };
+    let nested = {
+        let mut b = SceneBuilder::new();
+        b.attach(Geometry::Instance {
+            scene: Arc::clone(&quad),
+            transform: Affine3A::from_translation(glam::Vec3::new(0.0, 0.0, 1.0)),
+            transform_end: None,
+        });
+        Arc::new(b.commit())
+    };
+    let mut b = SceneBuilder::new();
+    b.attach(quad_mesh());
+    for (i, s) in [&quad, &quad, &nested].into_iter().enumerate() {
+        b.attach(Geometry::Instance {
+            scene: Arc::clone(s),
+            transform: Affine3A::from_scale_rotation_translation(
+                glam::Vec3::splat(1.0 + i as f32),
+                glam::Quat::from_rotation_z(0.3 * i as f32),
+                glam::Vec3::new(3.0 * i as f32, 1.0, 0.0),
+            ),
+            transform_end: None,
+        });
+    }
+    let scene = b.commit();
+
+    let key = |t: [Vec3A; 3]| t.map(|v| (v * 1e4).round().to_array().map(|x| x as i64));
+    let mut flat = Vec::new();
+    scene.visit_with_normals(
+        0..u32::MAX,
+        MASK_ALL,
+        |_, p| {
+            if let Piece::Triangle(t) = p {
+                flat.push(key(t));
+            }
+        },
+        |_, _, _| {},
+    );
+
+    let mut walked = Vec::new();
+    let mut protos: Vec<Vec<[Vec3A; 3]>> = Vec::new();
+    let mut places = Vec::new();
+    scene.walk_instances(
+        MASK_ALL,
+        |_, p| {
+            if let Piece::Triangle(t) = p {
+                walked.push(key(t));
+            }
+        },
+        |_, _, _| {},
+        |k, visit| {
+            assert_eq!(k, protos.len(), "keys are dense, each prototype once");
+            let mut tris = Vec::new();
+            visit(
+                &mut |_, p| {
+                    if let Piece::Triangle(t) = p {
+                        tris.push(t);
+                    }
+                },
+                &mut |_, _, _| {},
+            );
+            protos.push(tris);
+        },
+        |k, l2w, _, _| places.push((k, l2w)),
+    );
+    assert_eq!(protos.len(), 2, "quad and nested, quad shared");
+    assert_eq!(places.len(), 3);
+    for (k, l2w) in places {
+        for t in &protos[k] {
+            walked.push(key(t.map(|v| l2w.transform_point3a(v))));
+        }
+    }
+    flat.sort();
+    walked.sort();
+    assert_eq!(flat, walked);
+}

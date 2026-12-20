@@ -64,8 +64,11 @@ fn ctrl_c_writes_the_partial_render_and_exits_130() {
         .arg("render")
         .arg("-i")
         .arg(sample("cornellbox.usda"))
-        // Hours in a debug build, were it not stopped.
+        // Hours in a debug build, were it not stopped. Adaptive sampling
+        // off: on, a 32x32 region converges in a fraction of a second, and
+        // the render finishes before the signal lands.
         .args(["-o", "out.exr", "-s", "1000000", "--region", "0,0,32,32"])
+        .args(["--variance-threshold", "0"])
         .args(["-l", "info"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

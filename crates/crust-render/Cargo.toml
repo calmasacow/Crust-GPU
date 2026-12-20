@@ -30,12 +30,16 @@ jit = ["crust-core/jit"]
 # that never maps a file and copies each one into memory, with no `unsafe`
 # opt-in compiled.
 mmap = ["crust-core/mmap"]
+# `--device optix`: render on an NVIDIA GPU through crust-gpu's OptiX
+# backend. Needs nvcc and OPTIX_ROOT at build time (see crust-gpu).
+optix = ["dep:crust-gpu", "crust-gpu/optix"]
 
 [dependencies]
 crust-core = { path = "../crust-core" }
 # Everything that decodes a file lives in crust-assets; this binary only
 # writes: `exr` for the linear EXR, `image` for the tone-mapped PNG.
 crust-assets = { path = "../crust-assets" }
+crust-gpu = { path = "../crust-gpu", optional = true }
 clap = { version = "4.5.48", features = ["derive"] }
 image.workspace = true
 indicatif = "0.18.0"

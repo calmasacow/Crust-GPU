@@ -542,6 +542,56 @@ impl Texture2D for UvTexture {
         };
         crate::to_working(self.gamut.as_ref(), rgba)
     }
+    fn levels(&self) -> Option<crust_core::TextureLevels> {
+        fn tiles<T: Texel>(tex: &UvTexture, tiles: &[Tile<T>]) -> Vec<crust_core::TileLevels> {
+            tiles
+                .iter()
+                .map(|t| crust_core::TileLevels {
+                    number: t.number,
+                    levels: t
+                        .levels
+                        .iter()
+                        .map(|l| {
+                            // The texel `bilinear` reads, channel for channel.
+                            let n = if t.alpha { 4 } else { 3 };
+                            let rgba = (0..l.width * l.height)
+                                .map(|i| {
+                                    let o = i * n;
+                                    let [r, g, b] = T::linear(&l.pixels, o, &tex.to_linear);
+                                    let a = if t.alpha {
+                                        T::alpha(&l.pixels, o + 3)
+                                    } else {
+                                        1.0
+                                    };
+                                    [r, g, b, a]
+                                })
+                                .collect();
+                            crust_core::LevelTexels {
+                                width: l.width as u32,
+                                height: l.height as u32,
+                                rgba,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect()
+        }
+        Some(crust_core::TextureLevels {
+            tiled: self.tiled,
+            gamut: self.gamut.map(|m| {
+                let r = m.transpose();
+                [
+                    r.x_axis.to_array(),
+                    r.y_axis.to_array(),
+                    r.z_axis.to_array(),
+                ]
+            }),
+            tiles: match &self.storage {
+                Storage::U8(t) => tiles(self, t),
+                Storage::F32(t) => tiles(self, t),
+            },
+        })
+    }
 }
 
 #[cfg(test)]

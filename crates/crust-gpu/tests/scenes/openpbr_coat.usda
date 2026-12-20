@@ -1,0 +1,189 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    doc = "GPU-vs-CPU test: openpbr_showcase's chrome, plastic and car-paint spheres (coat over metal), a coated plastic with a tinted, darkening coat, a velvet (fuzz) and a fuzz over a coat (the coat roughened under it), under its sphere lights and sky, through a pinhole camera."
+)
+
+def Xform "World"
+{
+    def DomeLight "Sky"
+    {
+        asset inputs:texture:file = @../../../../samples/sky_gradient.exr@
+        token inputs:texture:format = "latlong"
+    }
+
+    def Camera "Cam"
+    {
+        matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 0.9958932, -0.09053575, 0), (0, 0.09053575, 0.9958932, 0), (-1, 3, 16, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+        float focalLength = 50
+        float horizontalAperture = 73.63848
+        float verticalAperture = 41.42165
+    }
+
+    def Scope "Materials"
+    {
+        def Material "chrome"
+        {
+            token outputs:surface.connect = </World/Materials/chrome/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.95, 0.95, 0.95)
+                float inputs:baseMetalness = 1.0
+                float inputs:specularRoughness = 0.2
+                token outputs:surface
+            }
+        }
+        def Material "plastic"
+        {
+            token outputs:surface.connect = </World/Materials/plastic/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.8, 0.1, 0.1)
+                token outputs:surface
+            }
+        }
+        def Material "car_paint"
+        {
+            token outputs:surface.connect = </World/Materials/car_paint/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.8, 0.05, 0.05)
+                float inputs:baseMetalness = 0.9
+                float inputs:specularRoughness = 0.25
+                float inputs:coatWeight = 1.0
+                float inputs:coatRoughness = 0.1
+                float inputs:coatIor = 1.5
+                token outputs:surface
+            }
+        }
+        def Material "velvet"
+        {
+            token outputs:surface.connect = </World/Materials/velvet/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.3, 0.05, 0.4)
+                float inputs:fuzzWeight = 1.0
+                color3f inputs:fuzzColor = (0.9, 0.6, 1.0)
+                float inputs:fuzzRoughness = 0.4
+                token outputs:surface
+            }
+        }
+        def Material "fuzzy_coat"
+        {
+            token outputs:surface.connect = </World/Materials/fuzzy_coat/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.1, 0.3, 0.6)
+                float inputs:coatWeight = 1.0
+                float inputs:coatRoughness = 0.15
+                float inputs:fuzzWeight = 0.6
+                color3f inputs:fuzzColor = (1.0, 1.0, 1.0)
+                float inputs:fuzzRoughness = 0.8
+                token outputs:surface
+            }
+        }
+        def Material "tinted_coat"
+        {
+            token outputs:surface.connect = </World/Materials/tinted_coat/Surface.outputs:surface>
+            def Shader "Surface"
+            {
+                uniform token info:id = "crust:openpbr"
+                color3f inputs:baseColor = (0.2, 0.6, 0.3)
+                float inputs:baseDiffuseRoughness = 0.5
+                float inputs:coatWeight = 0.7
+                color3f inputs:coatColor = (0.9, 0.7, 0.4)
+                float inputs:coatRoughness = 0.3
+                float inputs:coatIor = 1.6
+                float inputs:coatDarkening = 1.0
+                token outputs:surface
+            }
+        }
+    }
+
+    def Xform "Scene"
+    {
+        def Mesh "ground" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            uniform token subdivisionScheme = "none"
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-40, 0, -40), (-40, 0, 40), (40, 0, 40), (40, 0, -40)]
+            rel material:binding = </World/Materials/plastic>
+        }
+        def Sphere "s_chrome" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (-7.5, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/chrome>
+        }
+        def Sphere "s_plastic" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (-5, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/plastic>
+        }
+        def Sphere "s_car_paint" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (-2.5, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/car_paint>
+        }
+        def Sphere "s_velvet" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (2.5, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/velvet>
+        }
+        def Sphere "s_fuzzy_coat" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (5, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/fuzzy_coat>
+        }
+        def Sphere "s_tinted_coat" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 1.0
+            double3 xformOp:translate = (0, 1, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            rel material:binding = </World/Materials/tinted_coat>
+        }
+    }
+
+    def SphereLight "Light1"
+    {
+        float inputs:radius = 1.5
+        color3f inputs:color = (15, 15, 15)
+        float inputs:intensity = 1.0
+        double3 xformOp:translate = (-2, 8, 3)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def SphereLight "Light2"
+    {
+        float inputs:radius = 1.5
+        color3f inputs:color = (18, 12, 9)
+        float inputs:intensity = 1.0
+        double3 xformOp:translate = (4, 8, -2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        int2 resolution = (320, 180)
+        int crust:maxDepth = 8
+    }
+}

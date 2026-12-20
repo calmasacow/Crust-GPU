@@ -34,6 +34,46 @@ pub trait Texture: Send + Sync {
     /// but this is consulted from inside a renderer's inner loop where a
     /// panic takes down a worker thread. Return a fallback instead.
     fn eval(&self, u: f32, v: f32, width: f32) -> [f32; 4];
+
+    /// The texture's texels, for a host that evaluates it elsewhere (a GPU):
+    /// every tile's mip chain decoded to what [`Texture::eval`] blends —
+    /// linear RGBA, before [`TextureLevels::gamut`] — so a bilinear tap in a
+    /// level, a linear blend between levels and then the gamut reproduce
+    /// `eval`. `None` (the default)
+    /// when the texture holds no such chain resident: a streamed or
+    /// procedural one, which such a host cannot take.
+    fn levels(&self) -> Option<TextureLevels> {
+        None
+    }
+}
+
+/// [`Texture::levels`]: a texture's resident texels.
+#[derive(Clone, Debug, Default)]
+pub struct TextureLevels {
+    /// Whether tiles are addressed by the integer part of `(u, v)` (UDIM,
+    /// `u + 10·v + 1001`); a single image wraps instead.
+    pub tiled: bool,
+    /// Row-major 3×3 into the working space, applied after filtering with
+    /// negatives clamped to 0; `None` when the texels already are in it.
+    pub gamut: Option<[[f32; 3]; 3]>,
+    pub tiles: Vec<TileLevels>,
+}
+
+/// One tile's mip chain, finest first.
+#[derive(Clone, Debug, Default)]
+pub struct TileLevels {
+    /// The UDIM number (1001 for a single image).
+    pub number: u32,
+    pub levels: Vec<LevelTexels>,
+}
+
+/// One mip level: `width × height` linear RGBA texels, rows top-down (row 0
+/// is `v = 1`).
+#[derive(Clone, Debug, Default)]
+pub struct LevelTexels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<[f32; 4]>,
 }
 
 /// A shared handle to a [`Texture`], carryable inside an [`crate::Op`].

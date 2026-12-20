@@ -266,6 +266,11 @@ impl Shaping {
         self.axis
     }
 
+    /// World → light-local, as the IES lookup reads directions.
+    pub fn world_to_light(&self) -> Mat3A {
+        self.world_to_light
+    }
+
     /// An upper bound on [`Shaping::factor`] over every direction, as one
     /// number per channel's largest: focus only blends toward its tint, the
     /// cone only darkens, and bilinear IES never exceeds its table's largest
@@ -437,6 +442,11 @@ impl LightTexture {
         self.pixels[index(t, self.height) * self.width + index(s, self.width)]
     }
 
+    /// Row-major texels, row 0 at the top.
+    pub fn pixels(&self) -> &[Vec3A] {
+        &self.pixels
+    }
+
     /// The mean texel. Under the nearest lookup every texel covers the same
     /// share of the light's surface, so this is the map's area average.
     pub fn mean(&self) -> Vec3A {
@@ -477,6 +487,12 @@ impl RectTexture {
             dual_u: edge_v.cross(n) / n2,
             dual_v: n.cross(edge_u) / n2,
         })
+    }
+
+    /// The image, and the frame [`RectTexture::at`] reads it through:
+    /// `(image, origin, dual_u, dual_v)`.
+    pub fn parts(&self) -> (&LightTexture, Vec3A, Vec3A, Vec3A) {
+        (&self.image, self.origin, self.dual_u, self.dual_v)
     }
 
     /// The map's average over the rectangle.
@@ -542,6 +558,21 @@ impl IesProfile {
     /// `inputs:shaping:ies:normalize` divides by. See [`profile_power`].
     pub fn power(&self) -> f32 {
         self.power
+    }
+
+    /// Polar angles (radians, ascending).
+    pub fn v_angles(&self) -> &[f32] {
+        &self.v_angles
+    }
+
+    /// Azimuthal angles (radians, ascending, covering 0–2π).
+    pub fn h_angles(&self) -> &[f32] {
+        &self.h_angles
+    }
+
+    /// `intensity()[h][v]`, candela.
+    pub fn intensity(&self) -> &[Vec<f32>] {
+        &self.intensity
     }
 
     /// The largest intensity in the table: [`IesProfile::eval`] interpolates

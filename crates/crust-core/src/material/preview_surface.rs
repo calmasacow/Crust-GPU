@@ -363,6 +363,28 @@ impl PreviewSurface {
     }
 
     /// Names the primvar the textures read, when it is not `st`.
+    /// The constants the textured inputs write over.
+    pub fn base(&self) -> &OpenPBR {
+        &self.base
+    }
+
+    /// The texture-driven inputs, each with the field it drives.
+    pub fn inputs(&self) -> &[(Target, UvInput)] {
+        &self.inputs
+    }
+
+    /// The tangent-space normal map, decoded by its texture's own
+    /// `scale`/`bias` into `[-1, 1]`.
+    pub fn normal_input(&self) -> Option<&UvInput> {
+        self.normal.as_ref()
+    }
+
+    /// A cutout or a primvar other than `st`: what a host that reads only
+    /// `inputs`, `normal_input` and `base` would get wrong.
+    pub fn has_extras(&self) -> bool {
+        self.cutout.is_some() || self.uv_primvar.is_some()
+    }
+
     pub fn with_uv_primvar(mut self, primvar: Option<String>) -> PreviewSurface {
         self.uv_primvar = primvar.filter(|p| p != "st");
         self
@@ -425,6 +447,10 @@ impl PreviewSurface {
 }
 
 impl PatternMaterial for PreviewSurface {
+    fn pattern_as_preview_surface(&self) -> Option<&PreviewSurface> {
+        Some(self)
+    }
+
     fn pattern_kind(&self) -> &'static str {
         "UsdPreviewSurface (textured)"
     }

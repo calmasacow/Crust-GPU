@@ -189,6 +189,11 @@ pub struct DomeLight {
 }
 
 impl DomeLight {
+    /// The dome's map, `None` for a constant one.
+    pub fn map(&self) -> Option<&EnvironmentMap> {
+        self.map.as_deref()
+    }
+
     pub fn new(tint: Vec3A, map: Option<Arc<EnvironmentMap>>, light_to_world: Mat3A) -> Self {
         Self {
             tint,

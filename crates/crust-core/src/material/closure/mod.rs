@@ -63,6 +63,18 @@ use mx::{Fresnel, FresnelModel};
 /// silently drops one.
 pub const MAX_LEAVES: usize = 8;
 
+/// See [`crate::bsdl_energy_tables`].
+pub(crate) fn bsdl_energy_tables() -> [&'static [f32]; 5] {
+    use bsdl_tables::*;
+    [
+        &GGX,
+        &DIELECTRIC_REFL_FRONT,
+        &DIELECTRIC_REFL_BACK,
+        &DIELECTRIC_BOTH_FRONT,
+        &DIELECTRIC_BOTH_BACK,
+    ]
+}
+
 /// The GGX alpha floor: BSDL's `EPSILON`, which its MaterialX lobes clamp
 /// the authored alphas to. A mirror this sharp is already indistinguishable
 /// from a delta at any pixel footprint.

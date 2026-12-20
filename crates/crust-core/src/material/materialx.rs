@@ -241,6 +241,28 @@ impl MtlxMaterial {
             .sum()
     }
 
+    /// The pattern program the closure tree reads its slots from: what a
+    /// host that shades elsewhere (a GPU backend) runs.
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
+
+    /// The BSDF tree, its EDF terms and interior volume.
+    pub fn closures(&self) -> &Closures {
+        &self.closures
+    }
+
+    /// The working space's luminance weights leaf selection weighs by.
+    pub fn luma(&self) -> utils::Luma {
+        self.luma
+    }
+
+    /// A cutout, which a host that reads only `program` and `closures`
+    /// would render opaque.
+    pub fn has_presence(&self) -> bool {
+        self.presence.is_some()
+    }
+
     fn resolved(&self, r_in: &Ray, rec: &HitRecord) -> PooledClosure {
         self.with_slots(r_in, rec, |s| {
             PooledClosure::resolve(&self.closures, s, r_in, rec, self.luma)
@@ -343,6 +365,10 @@ fn run_at<R>(
 }
 
 impl Material for MtlxMaterial {
+    fn as_mtlx(&self) -> Option<&MtlxMaterial> {
+        Some(self)
+    }
+
     fn kind(&self) -> &'static str {
         "MaterialX"
     }
